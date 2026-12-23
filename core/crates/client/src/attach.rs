@@ -2,6 +2,8 @@
 
 use std::io;
 
+use weavr_types::Continues;
+
 use crate::connection::{Connection, read_control, send_control};
 use crate::frame;
 use crate::messages::{Request, Response, SessionView};
@@ -24,6 +26,7 @@ pub enum AttachEvent {
     },
     Ended {
         exit_code: Option<i32>,
+        continues: Option<Continues>,
     },
 }
 
@@ -77,8 +80,14 @@ impl AttachReader {
                 (frame::FrameKind::Snapshot, bytes) => return Ok(AttachEvent::Snapshot(bytes)),
                 (frame::FrameKind::Output, bytes) => return Ok(AttachEvent::Output(bytes)),
                 (frame::FrameKind::Control, payload) => match serde_json::from_slice(&payload) {
-                    Ok(Response::Ended { exit_code }) => {
-                        return Ok(AttachEvent::Ended { exit_code });
+                    Ok(Response::Ended {
+                        exit_code,
+                        continues,
+                    }) => {
+                        return Ok(AttachEvent::Ended {
+                            exit_code,
+                            continues,
+                        });
                     }
                     Ok(Response::Resized {
                         cols,

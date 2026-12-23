@@ -3,8 +3,8 @@
 use super::app::App;
 use super::form::{Does, Form, Row};
 use super::keys::TuiCommand;
-use super::overlay::{Action, Page};
-use super::theme::{AUTO, THEMES};
+use super::overlay::{Action, Item, Overlay, Page};
+use super::theme::{self, AUTO};
 use crate::messages::LANGUAGES;
 use crate::team::Overview;
 
@@ -36,6 +36,34 @@ impl App {
         )
     }
 
+    /// The colours by name. Moving over them shows each one (`show_colours`).
+    pub(super) fn colour_items(&self) -> Vec<Item> {
+        let now = self.chosen_theme();
+        let item = |id: &'static str| {
+            let name = self.texts.get(&format!("tui.theme.{id}"));
+            Item::new(name, Action::SetTheme(id)).marked(id == now)
+        };
+        theme::choices().map(item).collect()
+    }
+
+    /// Draws with the colours under the choice while their list is open, and with those of the
+    /// settings again when it is not.
+    pub(super) fn show_colours(&mut self) {
+        let shown = match &self.overlay {
+            Some(Overlay::Panel(list)) if list.page == Some(Page::Colours) => {
+                match list.items.get(list.selected).map(|i| &i.action) {
+                    Some(Action::SetTheme(id)) => Some(*id),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if self.shown_theme != shown {
+            self.shown_theme = shown;
+            self.colour();
+        }
+    }
+
     pub(super) fn settings_form(&self) -> Form {
         let texts = &self.texts;
         let heading = |name: &str| {
@@ -47,9 +75,7 @@ impl App {
             self.setting(&key, name, value, Does::Open(Action::OpenPage(page)))
         };
 
-        let themes: Vec<&'static str> = std::iter::once(AUTO)
-            .chain(THEMES.iter().map(|t| t.id))
-            .collect();
+        let themes: Vec<&'static str> = theme::choices().collect();
         let theme = self.chosen_theme();
         let at = themes.iter().position(|id| *id == theme).unwrap_or(0);
         let colours = around(at, themes.len(), |i| Action::SetTheme(themes[i]));
@@ -59,6 +85,7 @@ impl App {
             texts.get(&format!("tui.theme.{theme}")),
             colours,
         );
+        colours.list = Some(Action::OpenPage(Page::Colours));
         if theme == AUTO {
             colours.about = texts.get("tui.settings.about_automatic");
         }

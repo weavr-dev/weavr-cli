@@ -7,6 +7,7 @@ use super::app::{App, Effect};
 use super::form::{Does, Form};
 use super::keys::TuiCommand;
 use super::overlay::{Action, Item, Overlay, Page, Panel};
+use super::theme::Colours;
 use crate::commands::browser_url;
 use crate::ipc::{LinkState, ShareWhat};
 use crate::skill::{self, State};
@@ -126,6 +127,10 @@ impl App {
             Page::Integrations => effects.push(Effect::FindAgents),
             Page::Settings if self.installed.is_none() => effects.push(Effect::FindAgents),
             Page::Browsers | Page::PairBrowser => self.open_browsers(),
+            // "Automatic" shows what goes with the background, whatever is chosen now.
+            Page::Colours if self.colours == Colours::Full && self.background.is_none() => {
+                effects.push(Effect::AskBackground);
+            }
             _ => {}
         }
         if page != Page::Team {
@@ -192,9 +197,11 @@ impl App {
         area: ratatui::layout::Rect,
         effects: &mut Vec<Effect>,
     ) {
+        let colours = self.page().is_some_and(|(page, _)| page == Page::Colours);
         let open = self.overlay.take();
-        // The command list has done its work with one choice.
-        let stays = keeps_page(&action) && !matches!(open, Some(Overlay::Palette(_)));
+        // The command list and the one of colours have done their work with one choice.
+        let done = colours || matches!(open, Some(Overlay::Palette(_)));
+        let stays = keeps_page(&action) && !done;
         self.act(action, area, effects);
         if stays && self.overlay.is_none() {
             self.overlay = open;
@@ -222,6 +229,10 @@ impl App {
         let (title, lines, items) = match page {
             Page::Team => ("tui.page.team", self.team_lines(), self.team_items()),
             Page::Settings | Page::Share => return Panel::default(),
+            Page::Colours => {
+                let about = vec![self.texts.get("tui.colours.about")];
+                ("tui.page.theme", about, self.colour_items())
+            }
             Page::Question => {
                 let (title, lines, items) = self.question_window();
                 return Panel {
@@ -638,6 +649,45 @@ mod tests {
         }
         let set = &app.settings;
         assert!(!set.no_column && !set.quiet && !set.no_messages && !set.f1_to_programs);
+    }
+
+    #[test]
+    fn colours_are_chosen_from_a_list_that_shows_each_one() {
+        let mut app = app();
+        app.on_keys(b"\x02s\r", AREA);
+        let names = |app: &App| match &app.overlay {
+            Some(Overlay::Panel(p)) => p.items.iter().map(|i| i.label.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let all = [
+            "Automatic",
+            "Terminal colours",
+            "Weavr",
+            "Night",
+            "Light background",
+            "High contrast",
+        ];
+        assert_eq!(names(&app)[..6], all);
+        let before = app.theme.id;
+        // Moving shows, and saves nothing.
+        assert_eq!(app.on_keys(b"\x1b[B\x1b[B\x1b[B", AREA), []);
+        assert_eq!((app.theme.id, &app.settings.theme), ("night", &None));
+        app.on_keys(b"\x1b", AREA);
+        app.on_idle(AREA);
+        assert!(app.overlay.is_none());
+        assert_eq!((app.theme.id, &app.settings.theme), (before, &None));
+        // Enter takes it.
+        let effects = app.on_keys(b"\x02s\r\x1b[B\x1b[B\x1b[B\r", AREA);
+        assert!(effects.contains(&Effect::SaveSettings));
+        assert_eq!(app.settings.theme.as_deref(), Some("night"));
+        assert_eq!((app.theme.id, app.overlay.is_none()), ("night", true));
+        // It begins with the one in use; one step is shown even for the last.
+        app.on_keys(b"\x02s\r\x1b[A", AREA);
+        assert_eq!(app.theme.id, "weavr");
+        // The arrows in the settings still go one by one.
+        app.overlay = None;
+        app.on_keys(b"\x02s\x1b[C", AREA);
+        assert_eq!(app.settings.theme.as_deref(), Some("light"));
     }
 
     #[test]

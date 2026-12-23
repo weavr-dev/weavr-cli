@@ -20,7 +20,10 @@ use super::theme::Theme;
 pub const SHEET_AFTER: Duration = Duration::from_millis(400);
 /// Widest a key gets with its text.
 const CELL: u16 = 23;
-const SHEET_LEAST: (u16, u16) = (80, 16);
+/// Below this width the sheet has fewer columns, and what belongs to the whole program is in one
+/// of them.
+const SHEET_WIDE: u16 = 80;
+const SHEET_LEAST_ROWS: u16 = 16;
 const HELP_WIDTH: u16 = 80;
 
 const WIDE: &[&[Group]] = &[&[
@@ -33,6 +36,11 @@ const WIDE: &[&[Group]] = &[&[
 const NARROW: &[&[Group]] = &[
     &[Group::Terminals, Group::Panes, Group::Go],
     &[Group::Tabs, Group::Team, Group::Weavr],
+];
+const PAIRS: &[&[Group]] = &[
+    &[Group::Terminals, Group::Panes],
+    &[Group::Go, Group::Team],
+    &[Group::Tabs, Group::Weavr],
 ];
 const SINGLE: &[&[Group]] = &[
     &[Group::Terminals],
@@ -177,19 +185,31 @@ impl App {
 
     /// The sheet's frame and words, while it is shown; `area` is the whole terminal.
     fn sheet_parts(&self, area: Rect) -> Option<(Rect, Vec<Piece>)> {
-        let small = area.width < SHEET_LEAST.0 || area.height < SHEET_LEAST.1;
-        if small || !self.sheet || !self.prefix_armed() {
+        if area.height < SHEET_LEAST_ROWS || !self.sheet || !self.prefix_armed() {
             return None;
         }
+        let whole = area.width >= SHEET_WIDE;
         // The status bar stays free, with or without the marker above it.
         let bottom = self.window_area(area).bottom().min(area.bottom() - 1);
         let area = Rect {
             height: bottom - area.y,
             ..area
         };
-        let inner = area.width - 2;
+        let inner = area.width.saturating_sub(2);
         let (mut pieces, rows) = if inner >= CELL * 5 {
             self.key_block(WIDE, inner / 5, true)
+        } else if !whole {
+            let (bands, across) = match inner / CELL {
+                0 | 1 => (SINGLE, 1),
+                2 => (PAIRS, 2),
+                _ => (NARROW, 3),
+            };
+            let block = self.key_block(bands, inner / across, false);
+            // Half of the keys would look like all of them.
+            if block.1 + 2 > area.height {
+                return None;
+            }
+            block
         } else {
             let bands = [NARROW[0], &NARROW[1][..2]];
             self.key_block(&bands, inner / 3, false)
@@ -209,7 +229,7 @@ impl App {
         let mut x = outer.x + 2;
         for row in ROWS
             .iter()
-            .filter(|r| r.group == Group::Weavr && r.fixed != Some("Ctrl+B"))
+            .filter(|r| whole && r.group == Group::Weavr && r.fixed != Some("Ctrl+B"))
         {
             let mut words = self.key_row(row, x, outer.bottom() - 1);
             words.retain(|p| p.text != "  ");
@@ -404,7 +424,7 @@ impl App {
                 }
                 KeyInput::F1(_) => {
                     self.help = false;
-                    self.open_commands();
+                    self.open_commands(area);
                 }
                 KeyInput::Forward(bytes) => {
                     for key in decode(bytes) {
@@ -421,7 +441,7 @@ impl App {
             Key::Esc => self.help = false,
             Key::Char(' ') if self.help => {
                 self.help = false;
-                self.open_commands();
+                self.open_commands(windows);
             }
             Key::Left | Key::Right => {
                 self.help_at = HelpAt {
@@ -449,11 +469,18 @@ impl App {
 
     /// The last row of the help: what its keys do.
     fn help_keys(&self, help: &Help) -> (Rect, String) {
-        let mut keys = self.texts.get("tui.keys.help");
         let furthest = help.rows - usize::from(help.body.height).min(help.rows);
-        if furthest > 0 {
-            let scroll = self.help_at.scroll.min(furthest);
-            keys = format!("↑ {scroll} ↓ {}   {keys}", furthest - scroll);
+        let scroll = self.help_at.scroll.min(furthest);
+        let row_of = |key: &str| match furthest {
+            0 => self.texts.get(key),
+            _ => {
+                let more = furthest - scroll;
+                format!("↑ {scroll} ↓ {more}   {}", self.texts.get(key))
+            }
+        };
+        let mut keys = row_of("tui.keys.help");
+        if width(&keys) > help.body.width {
+            keys = row_of("tui.keys.help_short");
         }
         let row = Rect {
             y: help.outer.bottom().saturating_sub(2),
@@ -605,7 +632,7 @@ mod tests {
         assert!(!shown(&app) && !app.prefix_armed(), "Esc cancels");
         // Too small, or something else is open: the status bar says enough.
         assert!(
-            !rows(&waited("en", (79, 24), SHEET_AFTER), (79, 24))
+            !rows(&waited("en", (44, 24), SHEET_AFTER), (44, 24))
                 .concat()
                 .contains("then ─")
         );
@@ -652,6 +679,26 @@ mod tests {
                 let there: Vec<TuiCommand> = help.pieces.iter().filter_map(|p| p.command).collect();
                 assert!(COMMANDS.iter().all(|c| there.contains(&c.id)));
                 assert!(!rows(&app, size).concat().contains('…'), "{language}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_window_has_the_sheet_and_the_help_is_whole() {
+        for (language, _) in LANGUAGES {
+            for size in [(58, 24), (72, 24), (50, 24)] {
+                let mut app = waited(language, size, SHEET_AFTER);
+                let shown = rows(&app, size);
+                assert!(!shown.concat().contains('…'), "{language}: {shown:#?}");
+                let title = app.texts.get("tui.sheet.title");
+                assert!(shown.concat().contains(&title), "{language}: {shown:#?}");
+                for word in ["commands", "help", "leave", "settings", "new_shell"] {
+                    let word = app.texts.get(&format!("tui.sheet.{word}"));
+                    assert!(shown.concat().contains(&word), "{word}: {shown:#?}");
+                }
+                app.open_help();
+                let shown = rows(&app, size);
+                assert!(!shown.concat().contains('…'), "{language}: {shown:#?}");
             }
         }
     }

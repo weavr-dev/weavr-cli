@@ -114,6 +114,22 @@ pub struct Inside {
     pub up: Option<PathBuf>,
     /// Name and path of each, by name.
     pub folders: Vec<(String, PathBuf)>,
+    /// Those of them that are projects.
+    pub projects: HashSet<PathBuf>,
+}
+
+/// So many folders of one are looked at for what makes them projects.
+const LOOKED_AT: usize = 200;
+
+/// Whether `name`, in a folder, makes it a project.
+fn marks(name: &str) -> bool {
+    MARKERS.contains(&name) || MARKER_ENDINGS.iter().any(|end| name.ends_with(end))
+}
+
+fn is_project(folder: &Path) -> bool {
+    let entries = std::fs::read_dir(folder).into_iter().flatten();
+    let mut names = entries.filter_map(|e| usable(e.ok()?.file_name()));
+    names.any(|name| marks(&name))
 }
 
 /// The part of `typed` that names a folder, and the start of a name after it.
@@ -138,10 +154,15 @@ pub fn look_into(of: &str, base: &Path, home: Option<&Path>) -> Inside {
         .filter_map(|e| Some((usable(e.file_name())?, e.path())))
         .collect();
     folders.sort_by_cached_key(|(name, _)| (name.to_lowercase(), name.clone()));
+    let started = Instant::now();
+    let near = folders.iter().take(LOOKED_AT).map(|(_, path)| path);
+    let near = near.take_while(|_| started.elapsed() < MAX_TIME / 4);
+    let projects = near.filter(|path| is_project(path)).cloned().collect();
     Inside {
         of: of.to_owned(),
         up: folder.parent().map(Path::to_path_buf),
         folders,
+        projects,
     }
 }
 
@@ -223,8 +244,7 @@ fn scan(home: &Path) -> Vec<PathBuf> {
             let Some(name) = usable(entry.file_name()) else {
                 continue;
             };
-            project |= MARKERS.contains(&name.as_str())
-                || MARKER_ENDINGS.iter().any(|end| name.ends_with(end));
+            project |= marks(&name);
             if depth < DEPTH
                 && !name.starts_with('.')
                 && !SKIPPED.contains(&name.as_str())
@@ -399,8 +419,8 @@ impl Picker {
         }
     }
 
-    /// The way up and the folders that start with what is typed after the last separator, less
-    /// the `shown` projects. Hidden ones need the dot.
+    /// The folders that start with what is typed after the last separator, less the `shown`
+    /// projects; hidden ones need the dot. Projects come first, then the way up.
     fn folders(&self, typed: &str, shown: &HashSet<String>) -> Vec<Row> {
         let (of, start) = split(typed);
         let start = start.trim_end_matches('"');
@@ -423,12 +443,15 @@ impl Picker {
                 && (start.starts_with('.') || !name.starts_with('.'))
                 && !shown.contains(&workspace_key(path))
         });
-        let below = below.map(|(name, _)| Row {
+        let (projects, others): (Vec<_>, Vec<_>) =
+            below.partition(|(_, path)| inside.projects.contains(path));
+        let others = others.into_iter().map(|(name, _)| Row {
             kind: Kind::Folder,
             label: format!("{name}{separator}"),
             value: format!("{of}{name}{separator}"),
         });
-        up.chain(below).collect()
+        let projects = projects.into_iter().map(|(_, path)| self.row(path));
+        projects.chain(up).chain(others).collect()
     }
 
     /// Lists the projects that fit what is typed, the best first, and the folders under them.
@@ -688,6 +711,7 @@ mod tests {
             of: of.into(),
             up: Some(up.into()),
             folders: names.iter().map(folder).collect(),
+            projects: HashSet::new(),
         }
     }
 
@@ -768,5 +792,27 @@ mod tests {
         picker.found(vec!["/x".into()], None, "");
         picker.found(vec!["/y".into()], None, "");
         assert_eq!(picker.picked().map(|r| r.value.as_str()), Some("b/"));
+    }
+
+    #[test]
+    fn a_project_beside_the_open_one_is_opened_and_not_looked_into() {
+        let dir = tree(&["web/package.json", "docs/", "api/.git/"]);
+        let of = format!("{}{MAIN_SEPARATOR}", dir.path().display());
+        let mut picker = Picker::new(&of);
+        picker.found(Vec::new(), None, &of);
+        picker.looked_into(look_into(&of, Path::new("/"), None), &of);
+        let kinds: Vec<(String, Kind)> = names(&picker)
+            .into_iter()
+            .zip(picker.rows.iter().map(|r| r.kind))
+            .collect();
+        let row = |name: &str, kind| (name.to_owned(), kind);
+        assert_eq!(kinds[0], row("api", Kind::Project));
+        assert_eq!(kinds[1], row("web", Kind::Project));
+        assert_eq!(kinds[2].1, Kind::Up);
+        assert_eq!(
+            kinds[3],
+            row(&format!("docs{MAIN_SEPARATOR}"), Kind::Folder)
+        );
+        assert_eq!(picker.rows[1].value, format!("{of}web"));
     }
 }

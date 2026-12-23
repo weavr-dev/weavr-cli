@@ -11,6 +11,7 @@ pub mod find;
 pub mod folders;
 mod form;
 pub mod frame;
+mod going_on;
 pub mod hits;
 pub mod keymap;
 pub mod keys;
@@ -69,6 +70,7 @@ use crate::remote::RemoteError;
 use crate::settings::Settings;
 use crate::team::{Change, Overview, TeamShare};
 use app::{App, Effect, Workspace};
+use ended::Again;
 use launch::What;
 use page::Page;
 use panels::{Login, TeamState};
@@ -77,6 +79,9 @@ use shares::Shares;
 use tree::Elsewhere;
 use watch::Sample;
 use watching::watch_agents;
+
+/// The service's contract from which it starts again what ended, and says what can go on.
+const CONTINUES: u32 = 4;
 
 /// How often the interface checks the terminal size (K-11).
 const TICK: Duration = Duration::from_millis(250);
@@ -322,7 +327,8 @@ async fn event_loop(
                     Some((id, Some(AttachEvent::Resized { cols, rows, by_browser }))) => {
                         app.on_resized(&id, (cols, rows), by_browser);
                     }
-                    Some((id, Some(AttachEvent::Ended { exit_code }))) => {
+                    Some((id, Some(AttachEvent::Ended { exit_code, continues }))) => {
+                        app.endings.told(&id, continues);
                         app.on_ended(&id, exit_code);
                     }
                     Some((id, None)) => app.on_ended(&id, None),
@@ -372,6 +378,7 @@ fn refusal(reply: &Response, texts: &Messages) -> Option<String> {
             // The running service is from before this request existed.
             "invalid_request" | "unsupported_request" => texts.get("error.older_service"),
             "workspace_in_use" => texts.get("tui.workspace_in_use"),
+            "nothing_to_continue" => texts.get("tui.nothing_to_continue"),
             "refused_from_session" => texts.get("error.refused_from_session"),
             "caller_unverified" => texts.get("error.caller_unverified"),
             _ => texts.fmt("error.unexpected", &[("detail", code)]),
@@ -556,6 +563,11 @@ impl Service<'_> {
 
     /// Sends a request that only a person may make, beside the interface: checking who asks and
     /// reaching the relay both take a moment.
+    /// Whoever asks the service for an answer has read it, for every surface.
+    async fn answer_read(&mut self, request_id: String) {
+        let _ = self.conn.call(Request::Conversation { request_id }).await;
+    }
+
     fn person_asks(
         &self,
         app: &App,
@@ -756,6 +768,7 @@ impl Service<'_> {
             Report::LoginStarted { .. } | Report::LoginEnded { .. } => {}
             Report::Agents(samples) => {
                 let news = app.agents_seen(samples, std::time::Instant::now());
+                app.refresh_share();
                 if news && !app.settings.quiet {
                     ring();
                 }
@@ -770,6 +783,9 @@ impl Service<'_> {
             Report::Asked(list) => {
                 if app.questions_asked(&list) && !app.settings.quiet {
                     ring();
+                }
+                if let Some(id) = app.read_as_it_came() {
+                    self.answer_read(id).await;
                 }
             }
             Report::Sent {
@@ -1034,6 +1050,7 @@ impl Service<'_> {
             self.open_view(app, (&session.id, &session.alias), size)
                 .await;
         }
+        app.offer_to_go_on();
     }
 
     /// Opens a view on `session` at the size of the pane that shows it.
@@ -1101,10 +1118,15 @@ impl Service<'_> {
                 watching::ask_ending(self.paths.clone(), self.reports.clone(), ended);
             }
             for session in sessions {
+                let key = weavr_types::workspace_key(&session.workspace);
                 if session.state != SessionState::Running {
+                    // It ended before it had a tab, and gets one now.
+                    let id = SessionId::parse(&session.id).ok();
+                    if let Some(id) = id.filter(|_| session.unplaced && key == here) {
+                        running.push((id, session.alias));
+                    }
                     continue;
                 }
-                let key = weavr_types::workspace_key(&session.workspace);
                 if key == here
                     && let Ok(id) = SessionId::parse(&session.id)
                 {
@@ -1159,19 +1181,9 @@ impl Service<'_> {
         &mut self,
         app: &mut App,
         pane: PaneId,
-        (program, args): (Option<String>, Vec<String>),
-        alias: Option<String>,
-        cwd: PathBuf,
+        request: Request,
     ) -> std::io::Result<(Option<SessionId>, bool)> {
         let (cols, rows) = terminal::size();
-        let request = Request::StartSession {
-            alias,
-            program,
-            args,
-            cwd,
-            cols,
-            rows,
-        };
         let mut started = None;
         if let Some(Response::Session { session }) = self.ask(app, request).await?
             && let Ok(id) = SessionId::parse(&session.id)
@@ -1210,13 +1222,28 @@ impl Service<'_> {
                         let _ = view.writer.resize(cols, rows).await;
                     }
                 }
-                Effect::StartAgain { pane, session } => {
+                Effect::StartAgain { pane, session, how } => {
                     let Some(again) = app.endings.program(&session).cloned() else {
                         continue;
                     };
-                    let command = (again.program, again.args);
-                    let name = app.ended_name(pane);
-                    kept = self.start(app, pane, command, name, again.folder).await?.1;
+                    let (cols, rows) = terminal::size();
+                    let request = match self.conn.contract >= CONTINUES {
+                        true => Request::StartAgain {
+                            session: session.to_string(),
+                            going_on: how == Again::GoingOn,
+                            cols,
+                            rows,
+                        },
+                        false => Request::StartSession {
+                            alias: app.ended_name(pane),
+                            program: again.program,
+                            args: again.args,
+                            cwd: again.folder,
+                            cols,
+                            rows,
+                        },
+                    };
+                    kept = self.start(app, pane, request).await?.1;
                 }
                 Effect::Start { pane, what } => {
                     let mut found = PathBuf::new();
@@ -1231,10 +1258,17 @@ impl Service<'_> {
                         found = file;
                     }
                     let shell = std::env::var("SHELL").ok();
-                    let command = what.command(cfg!(windows), &found, shell.as_deref());
-                    let name = app.name_to_start(pane, what);
-                    let folder = app.workspace.clone();
-                    let (id, still) = self.start(app, pane, command, name, folder).await?;
+                    let (program, args) = what.command(cfg!(windows), &found, shell.as_deref());
+                    let (cols, rows) = terminal::size();
+                    let request = Request::StartSession {
+                        alias: app.name_to_start(pane, what),
+                        program,
+                        args,
+                        cwd: app.workspace.clone(),
+                        cols,
+                        rows,
+                    };
+                    let (id, still) = self.start(app, pane, request).await?;
                     if let Some(id) = id {
                         app.started.insert(id, what);
                     }
@@ -1417,6 +1451,7 @@ impl Service<'_> {
                         result,
                     });
                 }
+                Effect::AnswerRead { id } => self.answer_read(id).await,
                 Effect::TakeBack { id } => {
                     let request = Request::CancelRequest {
                         request_id: id.clone(),

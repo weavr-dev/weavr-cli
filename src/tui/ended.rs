@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::Paragraph;
-use weavr_types::{PaneId, SessionId, workspace_key};
+use weavr_types::{Continues, PaneId, Provider, SessionId, tool_in, workspace_key};
 
 use super::app::{App, Effect, collect_sessions, nonzero};
 use super::hits::{clip, contains, width};
@@ -33,6 +33,14 @@ pub struct Program {
     pub folder: PathBuf,
 }
 
+/// How what ended starts again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// With the conversation it had.
+    GoingOn,
+    FromTheStart,
+}
+
 /// One that ended with an error, and nobody has looked at it yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {
@@ -49,6 +57,12 @@ pub struct Endings {
     seen: HashSet<SessionId>,
     /// Since when the interface shows that they ended.
     since: HashMap<SessionId, Instant>,
+    /// Whether the conversation of a tool that ended goes on.
+    continues: HashMap<SessionId, Continues>,
+    /// Those that ended with the service or the computer.
+    left: HashSet<SessionId>,
+    /// Whether the line that offers to go on with these is shown.
+    pub(super) offering: bool,
 }
 
 impl Endings {
@@ -72,6 +86,27 @@ impl Endings {
 
     pub fn program(&self, id: &SessionId) -> Option<&Program> {
         self.programs.get(id)
+    }
+
+    /// The tool that a terminal was started with.
+    pub fn tool(&self, id: &SessionId) -> Option<Provider> {
+        let started = self.program(id)?;
+        tool_in(started.program.as_deref(), &started.args).map(|(tool, _)| tool)
+    }
+
+    pub fn continues(&self, id: &SessionId) -> Option<Continues> {
+        self.continues.get(id).copied()
+    }
+
+    /// What the service says of it when it ended.
+    pub fn told(&mut self, id: &SessionId, continues: Option<Continues>) {
+        if let Some(continues) = continues {
+            self.continues.insert(id.clone(), continues);
+        }
+    }
+
+    pub fn was_left(&self, id: &SessionId) -> bool {
+        self.left.contains(id)
     }
 }
 
@@ -110,6 +145,10 @@ impl App {
             args: session.args.clone(),
             folder: session.workspace.clone(),
         };
+        self.endings.told(&id, session.continues);
+        if session.left {
+            self.endings.left.insert(id.clone());
+        }
         self.endings.programs.insert(id, program);
     }
 
@@ -201,10 +240,60 @@ impl App {
         true
     }
 
-    /// The first item in the menu of a pane whose program ended.
-    pub(super) fn restart_item(&self, pane: PaneId) -> Option<Item> {
-        self.ended_in(pane)?;
-        Some(self.item("tui.menu.again", Action::Restart(pane)))
+    /// The first items in the menu of a pane whose program ended.
+    pub(super) fn restart_items(&self, pane: PaneId) -> Vec<Item> {
+        if self.ended_in(pane).is_none() {
+            return Vec::new();
+        }
+        let going_on = self.goes_on(pane).map(|how| {
+            let key = match how {
+                Continues::Choose => "tui.menu.continue_choose",
+                _ => "tui.menu.continue",
+            };
+            self.item(key, Action::Continue(pane))
+        });
+        let again = self.item("tui.menu.again", Action::Restart(pane));
+        going_on.into_iter().chain([again]).collect()
+    }
+
+    /// The tabs in which nothing runs, also empty ones; not those with a conversation that can
+    /// go on.
+    fn ended_tabs(&self) -> Vec<usize> {
+        let over = |id: &&SessionId| {
+            let ended = self.sessions.get(*id).is_some_and(|s| s.ended.is_some());
+            ended && matches!(self.endings.continues(id), None | Some(Continues::No))
+        };
+        let tabs = self.layout.tabs.iter().enumerate();
+        let ended = tabs.filter(|(_, tab)| {
+            let mut shown = Vec::new();
+            collect_sessions(&tab.root, &mut shown);
+            shown.iter().all(over)
+        });
+        ended.map(|(index, _)| index).collect()
+    }
+
+    /// Closes them all, where there are several: a single one has its own button.
+    pub(super) fn close_ended_item(&self) -> Option<Item> {
+        let count = self.ended_tabs().len();
+        let named = [("count", &*count.to_string())];
+        let text = self.texts.fmt("tui.menu.close_ended_tabs", &named);
+        (count > 1).then(|| Item::new(text, Action::CloseEndedTabs))
+    }
+
+    pub(super) fn close_ended_tabs(&mut self, effects: &mut Vec<Effect>) {
+        for index in self.ended_tabs().into_iter().rev() {
+            self.layout.close_tab(index);
+        }
+        effects.push(Effect::SaveLayout);
+    }
+
+    /// Enter in a pane whose program ended is its first button; `false` when nothing ended.
+    pub(super) fn enter_on_ended(&mut self, pane: PaneId, effects: &mut Vec<Effect>) -> bool {
+        let how = match self.goes_on(pane) {
+            Some(_) => Again::GoingOn,
+            None => Again::FromTheStart,
+        };
+        self.restart(pane, how, self.typed_at, effects)
     }
 
     /// The name a terminal had whose program ended in `pane`: the next one keeps it.
@@ -217,6 +306,7 @@ impl App {
     pub(super) fn restart(
         &mut self,
         pane: PaneId,
+        how: Again,
         at: Option<Instant>,
         effects: &mut Vec<Effect>,
     ) -> bool {
@@ -237,6 +327,7 @@ impl App {
             true => Effect::StartAgain {
                 pane,
                 session: id.clone(),
+                how,
             },
             false => Effect::Start { pane, what },
         });
@@ -262,50 +353,63 @@ impl App {
             },
         };
         let how = match code {
+            None if self.endings.was_left(id) => self.texts.get("tui.ended.left"),
             Some(code) => self
                 .texts
                 .fmt("tui.ended.code", &[("code", &code.to_string())]),
             None => self.texts.get("tui.ended.unknown"),
         };
-        let again = self.texts.get("tui.ended.again");
-        let close = self.texts.get("tui.ended.close");
-        let does_again = Some(Action::Restart(shown.pane));
-        let does_close = Some(Action::ClosePane(shown.pane));
+        let button = |key: &str, does: Action| (self.texts.get(key), Some(does));
+        let mut buttons = vec![
+            button("tui.ended.again", Action::Restart(shown.pane)),
+            button("tui.ended.close", Action::ClosePane(shown.pane)),
+        ];
+        if let Some(how) = self.goes_on(shown.pane) {
+            let key = match how {
+                // The tool shows its own list.
+                Continues::Choose => "tui.ended.continue_choose",
+                _ => "tui.ended.continue",
+            };
+            buttons.insert(0, button(key, Action::Continue(shown.pane)));
+        }
         let focused = self.focused_pane() == Some(shown.pane);
-        let keys = focused.then(|| {
-            let enter = self.texts.get("tui.ended.enter");
-            let shut = shortcut(TuiCommand::ClosePane).unwrap_or_default();
-            vec![
-                (format!(" {how}  "), None),
-                (again.clone(), does_again.clone()),
-                (format!(" {enter}  "), None),
-                (close.clone(), does_close.clone()),
-                (format!(" {shut} "), None),
-            ]
-        });
-        // Without the longer of the two keys: Enter is the one nobody would guess.
-        let enter_only = keys.clone().map(|mut parts| {
-            parts.truncate(4);
+        // `keys`: how many of the two are named, first the one nobody would guess.
+        let whole = |keys: usize| {
+            let enter = (keys > 0).then(|| self.texts.get("tui.ended.enter"));
+            let shut = (keys > 1).then(|| shortcut(TuiCommand::ClosePane).unwrap_or_default());
+            let last = buttons.len() - 1;
+            let mut parts = vec![(format!(" {how}  "), None)];
+            for (i, one) in buttons.iter().enumerate() {
+                let key = match i {
+                    0 => &enter,
+                    _ if i == last => &shut,
+                    _ => &None,
+                };
+                let gap = match keys {
+                    0 => " ",
+                    _ if i < last => "  ",
+                    _ => shut.as_ref().map_or("", |_| " "),
+                };
+                let after = key.as_ref().map(|key| format!(" {key}"));
+                parts.push(one.clone());
+                parts.push((format!("{}{gap}", after.unwrap_or_default()), None));
+            }
             parts
-        });
-        let plain = vec![
-            (format!(" {how}  "), None),
-            (again.clone(), does_again.clone()),
-            (" ".to_owned(), None),
-            (close.clone(), does_close.clone()),
-            (" ".to_owned(), None),
-        ];
-        let buttons = vec![
-            (again.clone(), does_again.clone()),
-            (" ".to_owned(), None),
-            (close, does_close),
-        ];
-        let least = vec![(clip(&again, row.width), does_again)];
+        };
+        let keys = [2, 1].into_iter().filter(|_| focused).map(whole);
+        let only = |count: usize| {
+            let some = buttons.iter().take(count).cloned();
+            let mut parts: Vec<_> = some.flat_map(|b| [b, (" ".to_owned(), None)]).collect();
+            parts.pop();
+            parts
+        };
+        let few = (1..=buttons.len()).rev().map(only);
+        let first = &buttons[0];
+        let least = vec![(clip(&first.0, row.width), first.1.clone())];
         let long = |parts: &[(String, Option<Action>)]| {
             parts.iter().map(|(text, _)| width(text)).sum::<u16>()
         };
-        let keys = keys.into_iter().chain(enter_only);
-        let mut ways = keys.chain([plain, buttons]);
+        let mut ways = keys.chain([whole(0)]).chain(few);
         let fits = ways.find(|parts| long(parts) <= row.width);
         let parts = fits.unwrap_or(least);
         let mut x = row.x;
@@ -355,7 +459,12 @@ impl App {
         };
         self.focus(shown.pane);
         match does {
-            Action::Restart(pane) => drop(self.restart(pane, Some(self.event_time), effects)),
+            Action::Restart(pane) => {
+                self.restart(pane, Again::FromTheStart, Some(self.event_time), effects);
+            }
+            Action::Continue(pane) => {
+                self.restart(pane, Again::GoingOn, Some(self.event_time), effects);
+            }
             other => self.act(other, area, effects),
         }
         true
@@ -401,6 +510,9 @@ mod tests {
             description: None,
             program: program.map(str::to_owned),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
+            continues: None,
+            left: false,
+            unplaced: false,
         }
     }
 
@@ -481,6 +593,7 @@ mod tests {
         let again = [Effect::StartAgain {
             pane,
             session: sid('a'),
+            how: Again::FromTheStart,
         }];
         app.tick(start);
         let after = |ms| start + Duration::from_millis(ms);
@@ -499,6 +612,100 @@ mod tests {
         assert_eq!(program.folder, PathBuf::from(HERE));
         assert_eq!(click(&mut app, "[Close]", after(900)), [Effect::SaveLayout]);
         assert_eq!(app.layout.tabs.len(), 1);
+    }
+
+    /// After a restart they would pile up. A conversation that can go on is kept.
+    #[test]
+    fn the_tabs_that_ended_are_closed_together() {
+        const CLOSE: &str = "Close the 3 ended tabs";
+        let four = || {
+            let mut app = app("en");
+            let pane = app.layout.new_tab("3");
+            app.assign(pane, sid('c'), "server".into(), 56, 20);
+            app.layout.new_tab("4");
+            app.layout.active_tab = 0;
+            app.on_ended(&sid('a'), None);
+            app
+        };
+        let menu = |app: &mut App| {
+            app.on_keys(b"\x02m", AREA);
+            rows(app, (80, 24)).concat()
+        };
+        let mut app = four();
+        assert!(
+            menu(&mut app).contains("Close the 2 ended tabs"),
+            "one is empty"
+        );
+        app.overlay = None;
+        app.on_ended(&sid('b'), Some(3));
+        assert!(menu(&mut app).contains(CLOSE));
+        assert_eq!(click(&mut app, CLOSE, Instant::now()), [Effect::SaveLayout]);
+        assert_eq!(app.layout.tabs.len(), 1);
+        assert_eq!(app.terminal_in_focus(), Some(&sid('c')), "it runs");
+        assert!(!menu(&mut app).contains("ended tabs"));
+
+        // The command list has it wherever one is.
+        let mut app = four();
+        app.on_ended(&sid('b'), None);
+        app.layout.active_tab = 2;
+        app.on_keys(b"\x02 ", AREA);
+        app.on_keys(b"close ended", AREA);
+        assert!(rows(&app, (80, 24)).concat().contains(CLOSE));
+        assert_eq!(app.on_keys(b"\r", AREA), [Effect::SaveLayout]);
+        assert_eq!(app.terminal_in_focus(), Some(&sid('c')));
+
+        let mut app = four();
+        app.endings.told(&sid('b'), Some(Continues::Yes));
+        app.on_ended(&sid('b'), None);
+        assert!(menu(&mut app).contains("Close the 2 ended tabs"));
+        // A single one has its own button.
+        app.overlay = None;
+        app.layout.close_tab(3);
+        assert!(!menu(&mut app).contains("ended tabs"));
+    }
+
+    #[test]
+    fn a_tool_goes_on_with_its_conversation_or_begins_a_new_one() {
+        for (language, continues, line) in [
+            (
+                "en",
+                Continues::Yes,
+                " Ended, exit code 0  [Continue] Enter  [Start again]  [Close] Ctrl+B x ━",
+            ),
+            (
+                "tr",
+                Continues::Choose,
+                " Bitti, çıkış kodu 0  [Devam et…] Enter  [Yeniden başlat]  [Kapat] Ctrl+B x ━",
+            ),
+        ] {
+            let mut app = app(language);
+            let pane = app.focused_pane().unwrap();
+            let start = |how| {
+                [Effect::StartAgain {
+                    pane,
+                    session: sid('a'),
+                    how,
+                }]
+            };
+            app.started_with(sid('a'), &told(&sid('a'), Some("claude"), &[]));
+            // The service says so with the end: before, nothing was said in it yet.
+            app.endings.told(&sid('a'), Some(continues));
+            app.on_ended(&sid('a'), Some(0));
+            let shown = rows(&app, (120, 24));
+            assert!(shown[22].contains(line), "{}", shown[22]);
+            assert_eq!(app.on_keys(b"\r", AREA), start(Again::GoingOn));
+            let again = app.texts.get("tui.ended.again");
+            let clicked = click(&mut app, &again, Instant::now());
+            assert_eq!(clicked, start(Again::FromTheStart));
+            app.on_keys(b"\x02m", AREA);
+            assert_eq!(app.on_keys(b"\r", AREA), start(Again::GoingOn));
+        }
+        // Without a conversation there is only the start.
+        let mut app = app("en");
+        app.endings.told(&sid('a'), Some(Continues::No));
+        app.on_ended(&sid('a'), Some(0));
+        let shown = rows(&app, (120, 24));
+        assert!(!shown[22].contains("Continue"), "{}", shown[22]);
     }
 
     /// A service from before it told the program: only what was started here is known.
@@ -535,6 +742,12 @@ mod tests {
         app.layout.tabs[0].focus = pane;
         let shown = rows(&app, (18, 6));
         assert!(shown[4].starts_with("[Start again]"), "{shown:#?}");
+        app.endings.told(&sid('a'), Some(Continues::Yes));
+        let shown = rows(&app, (18, 6));
+        assert!(shown[4].starts_with("[Continue]"), "{shown:#?}");
+        let shown = rows(&app, (80, 24));
+        let least = "[Continue] [Start again]";
+        assert!(shown[22].contains(least), "{}", shown[22]);
         for (width, height) in [(1, 1), (5, 3), (18, 2), (40, 8)] {
             rows(&app, (width, height));
         }

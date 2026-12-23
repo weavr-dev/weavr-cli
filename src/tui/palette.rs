@@ -14,7 +14,7 @@ use super::keymap::{self, COMMANDS, Needs};
 use super::keys::TuiCommand;
 use super::launch::{What, Where};
 use super::overlay::{Action, Key, Outcome, Overlay, Page, draw_row, key_in, title};
-use super::theme::{AUTO, THEMES, Theme};
+use super::theme::{self, AUTO, Theme};
 use super::watch::Mark;
 use crate::messages::{LANGUAGES, Messages};
 
@@ -28,6 +28,8 @@ const HERE: u8 = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Go,
+    /// What the left column has, where there is none.
+    Weavr,
     Do,
     Open,
     Set,
@@ -37,6 +39,7 @@ impl Section {
     fn key(self) -> &'static str {
         match self {
             Section::Go => "tui.commands.go",
+            Section::Weavr => "tui.commands.weavr",
             Section::Do => "tui.commands.do",
             Section::Open => "tui.commands.open",
             Section::Set => "tui.commands.set",
@@ -57,6 +60,8 @@ pub struct Entry {
     only_found: bool,
     /// Other words people look for it with; never shown.
     words: String,
+    /// It changes something at once, so it comes after all else that was found.
+    switch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +74,7 @@ enum Row {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
     title: String,
-    headings: [(Section, String); 4],
+    headings: [(Section, String); 5],
     /// What the keys do, and what is said when nothing matches or more follows.
     keys: String,
     none: (String, String),
@@ -114,18 +119,25 @@ fn fold(text: &str) -> String {
 /// would do something nobody asked for.
 fn rank(text: &str, words: &str, typed: &str) -> Option<u8> {
     let typed = typed.trim();
-    if text.starts_with(typed) {
-        return Some(0);
+    let ends = |rest: &str| !rest.starts_with(char::is_alphanumeric);
+    match text.strip_prefix(typed) {
+        Some(rest) if ends(rest) => return Some(0),
+        _ => {}
     }
     let one = |word: &str| {
-        let starts = |text: &str| {
-            let mut at = text.match_indices(word).map(|(at, _)| &text[..at]);
-            at.any(|before| !before.ends_with(char::is_alphanumeric))
+        // Whether a word there begins with it, or is it, when `whole`.
+        let begins = |text: &str, whole: bool| {
+            text.match_indices(word).any(|(at, _)| {
+                let (before, rest) = (&text[..at], &text[at + word.len()..]);
+                !before.ends_with(char::is_alphanumeric) && (!whole || ends(rest))
+            })
         };
         match () {
-            () if starts(text) => Some(1),
-            () if starts(words) => Some(2),
-            () => text.contains(word).then_some(3),
+            () if begins(text, true) || begins(words, true) => Some(1),
+            () if text.starts_with(typed) => Some(2),
+            () if begins(text, false) => Some(3),
+            () if begins(words, false) => Some(4),
+            () => text.contains(word).then_some(5),
         }
     };
     let ranks: Option<Vec<u8>> = typed.split_whitespace().map(one).collect();
@@ -141,8 +153,14 @@ impl Palette {
         };
         let mut palette = Palette {
             title: texts.get("tui.commands.title"),
-            headings: [Section::Go, Section::Do, Section::Open, Section::Set]
-                .map(|s| (s, texts.get(s.key()))),
+            headings: [
+                Section::Go,
+                Section::Weavr,
+                Section::Do,
+                Section::Open,
+                Section::Set,
+            ]
+            .map(|s| (s, texts.get(s.key()))),
             keys: texts.get("tui.keys.panel"),
             none: around("tui.commands.none", "text"),
             more: around("tui.commands.more", "count"),
@@ -170,11 +188,11 @@ impl Palette {
         }
         let ranked = all.filter_map(|(i, e)| {
             let rank = rank(&fold(&e.text), &fold(&e.words), &typed)?;
-            Some((rank, i))
+            Some((e.switch, rank, i))
         });
-        let mut ranked: Vec<(u8, usize)> = ranked.collect();
+        let mut ranked: Vec<(bool, u8, usize)> = ranked.collect();
         ranked.sort_unstable();
-        self.found = ranked.into_iter().map(|(_, i)| i).collect();
+        self.found = ranked.into_iter().map(|(.., i)| i).collect();
     }
 
     /// All rows, with a heading before each section while nothing is typed.
@@ -376,10 +394,15 @@ const OPENING: [TuiCommand; 4] = [
     TuiCommand::Question,
     TuiCommand::Help,
 ];
+/// What has a button in the left column or beside it. Without one the list has them near its
+/// beginning, in this order: the first is what Enter would do.
+const WITHOUT_COLUMN: [TuiCommand; 3] =
+    [TuiCommand::Settings, TuiCommand::Help, TuiCommand::Detach];
 
 impl App {
-    pub(super) fn open_commands(&mut self) {
-        self.overlay = Some(Overlay::Palette(Palette::new(&self.texts, self.entries())));
+    pub(super) fn open_commands(&mut self, area: Rect) {
+        let entries = self.entries(area);
+        self.overlay = Some(Overlay::Palette(Palette::new(&self.texts, entries)));
     }
 
     fn possible(&self, needs: Needs) -> bool {
@@ -391,7 +414,7 @@ impl App {
         }
     }
 
-    fn entries(&self) -> Vec<Entry> {
+    fn entries(&self, area: Rect) -> Vec<Entry> {
         let entry = |section, text: String, aside: String, action| Entry {
             section,
             sign: None,
@@ -400,10 +423,17 @@ impl App {
             action,
             only_found: false,
             words: String::new(),
+            switch: false,
+        };
+        let bare = self.sidebar_area(area).is_none();
+        let section_of = move |id: TuiCommand| match id {
+            id if bare && WITHOUT_COLUMN.contains(&id) => Section::Weavr,
+            id if OPENING.contains(&id) => Section::Open,
+            _ => Section::Do,
         };
         let commands = |section| {
             let mine = COMMANDS.iter().filter(move |c| {
-                (OPENING.contains(&c.id) == (section == Section::Open))
+                section_of(c.id) == section
                     && c.id != TuiCommand::Commands
                     && (c.id != TuiCommand::Alone || self.can_be_alone())
                     && self.possible(c.needs)
@@ -416,7 +446,10 @@ impl App {
                 };
                 let keys = keymap::shortcut(c.id).unwrap_or_default();
                 Entry {
-                    words: self.words(c.name),
+                    words: self.words(match c.id {
+                        TuiCommand::Grow(_) => "grow",
+                        _ => c.name,
+                    }),
                     ..entry(section, self.texts.get(&text), keys, Action::Do(c.id))
                 }
             })
@@ -447,12 +480,42 @@ impl App {
                 ..entry(Section::Go, text, String::new(), action)
             });
         }
+        let mut without: Vec<Entry> = commands(Section::Weavr).collect();
+        without.sort_by_key(|e| {
+            WITHOUT_COLUMN
+                .iter()
+                .position(|c| e.action == Action::Do(*c))
+        });
+        all.extend(without);
+        let ended = self.focused_pane().map(|pane| self.restart_items(pane));
+        for item in ended.into_iter().flatten() {
+            all.push(Entry {
+                words: self.words(match item.action {
+                    Action::Continue(_) => "continue",
+                    _ => "again",
+                }),
+                ..entry(Section::Do, item.label, String::new(), item.action)
+            });
+        }
         all.extend(commands(Section::Do));
         if let Some(session) = self.running_session_in_focus() {
             let text = self.texts.get("tui.menu.paste");
             all.push(Entry {
                 words: self.words("paste"),
                 ..entry(Section::Do, text, String::new(), Action::Paste(session))
+            });
+        }
+        if self.some_left() {
+            let text = self.texts.get("tui.commands.continue_all");
+            all.push(Entry {
+                words: self.words("continue"),
+                ..entry(Section::Do, text, String::new(), Action::ContinueAll)
+            });
+        }
+        if let Some(item) = self.close_ended_item() {
+            all.push(Entry {
+                words: self.words("close_ended"),
+                ..entry(Section::Do, item.label, String::new(), item.action)
             });
         }
         for tool in self.installed.iter().flatten() {
@@ -467,15 +530,38 @@ impl App {
         }
         all.extend(commands(Section::Open));
         for (page, key, words) in [
+            (Page::Colours, "tui.page.theme", "theme"),
             (Page::Browsers, "tui.page.browsers", "browsers"),
             (Page::Integrations, "tui.page.integrations", "integrations"),
-            (Page::TeamShares, "tui.shares", "share"),
+            (Page::TeamShares, "tui.shares", "shares"),
             (Page::Asked, "tui.page.asked", "asked"),
         ] {
             let action = Action::OpenPage(page);
             all.push(Entry {
                 words: self.words(words),
                 ..entry(Section::Open, self.texts.get(key), String::new(), action)
+            });
+        }
+        if let Some(text) = self.update_name() {
+            all.push(Entry {
+                words: self.words("update"),
+                ..entry(Section::Open, text, String::new(), Action::ShowUpdates)
+            });
+        }
+        for address in self.links_in_focus(area) {
+            // Not "Open …": who types that means something of Weavr's.
+            let text = self
+                .texts
+                .fmt("tui.commands.link", &[("address", &address)]);
+            all.push(Entry {
+                only_found: true,
+                words: self.words("link"),
+                ..entry(
+                    Section::Open,
+                    text,
+                    String::new(),
+                    Action::OpenLink(address),
+                )
             });
         }
         let mouse = self.texts.get("tui.commands.mouse");
@@ -529,6 +615,7 @@ impl App {
                 action: Action::GoTo(place.id),
                 only_found: false,
                 words: place.alias,
+                switch: false,
             };
             found.push((urgency, entry));
         }
@@ -551,9 +638,9 @@ impl App {
             action,
             only_found: false,
             words,
+            switch: false,
         };
-        let themes = std::iter::once(AUTO).chain(THEMES.iter().map(|t| t.id));
-        let themes = themes.map(|id| {
+        let themes = theme::choices().map(|id| {
             let name = self.texts.get(&format!("tui.theme.{id}"));
             let ground = match id {
                 "light" => self.words("light"),
@@ -570,22 +657,37 @@ impl App {
         }));
         // What choosing it does, not how it is now.
         let other = |on: bool| {
-            self.texts
-                .get(if on { "tui.sound.off" } else { "tui.sound.on" })
+            self.texts.get(if on {
+                "tui.switch.off"
+            } else {
+                "tui.switch.on"
+            })
         };
-        let sound = other(!self.settings.quiet);
-        let words = self.words("sound");
-        all.push(set("tui.sound", &sound, words, Action::ToggleSound));
-        let messages = other(!self.settings.no_messages);
-        let words = self.words("messages");
-        all.push(set(
-            "tui.messages",
-            &messages,
-            words,
-            Action::ToggleMessages,
-        ));
-        let f1 = other(!self.settings.f1_to_programs);
-        all.push(set("tui.f1", &f1, self.words("f1"), Action::ToggleF1));
+        for (title, on, words, action) in [
+            (
+                "tui.messages",
+                !self.settings.no_messages,
+                "messages",
+                Action::ToggleMessages,
+            ),
+            (
+                "tui.sound",
+                !self.settings.quiet,
+                "sound",
+                Action::ToggleSound,
+            ),
+            (
+                "tui.f1",
+                !self.settings.f1_to_programs,
+                "f1",
+                Action::ToggleF1,
+            ),
+        ] {
+            all.push(Entry {
+                switch: true,
+                ..set(title, &other(on), self.words(words), action)
+            });
+        }
         all
     }
 
@@ -649,6 +751,7 @@ mod tests {
         let pane = app.layout.new_tab("2");
         app.assign(pane, sid('d'), "dev".into(), 56, 20);
         app.layout.active_tab = 0;
+        app.updates.view = Some(weavr_client::UpdateView::default());
         let workspace = |path: &str| Workspace {
             path: path.into(),
             title: None,
@@ -755,6 +858,117 @@ mod tests {
         }
     }
 
+    /// Words people type before they know what a thing is called here, and what they mean. The
+    /// first entry must be it: Enter does that.
+    #[test]
+    fn everyday_words_lead_to_what_they_mean() {
+        let english = [
+            ("theme", "Colours"),
+            ("color", "Colours"),
+            ("colours", "Colours"),
+            ("dark", "Colours: Weavr"),
+            ("update", "Look for a new version…"),
+            ("upgrade", "Look for a new version…"),
+            ("version", "Look for a new version…"),
+            ("ask", "Team shares"),
+            ("clear", "New tab with a shell"),
+            ("quit", "Leave Weavr (everything keeps running)"),
+            ("exit", "Leave Weavr (everything keeps running)"),
+            ("close", "Close the pane (its terminal keeps running)"),
+            ("kill", "Terminate the program in this terminal…"),
+            ("resize", "Move the border to the left"),
+            ("restart", "New terminal…"),
+            ("window", "New terminal…"),
+            ("open", "New terminal…"),
+            ("list", "Workspaces"),
+            ("search", "Find in this terminal…"),
+            ("link", "Mouse: click, copy, scroll"),
+            ("copy", "Mouse: click, copy, scroll"),
+            ("paste", "Paste"),
+            ("login", "Team"),
+            ("invite", "Team"),
+            ("notifications", "Messages on screen: switch off"),
+            ("mute", "Sound: switch off"),
+            ("project", "New workspace…"),
+            ("folder", "New workspace…"),
+            ("rename", "Rename this terminal…"),
+            ("phone", "Remote access"),
+            ("shortcuts", "Help: all keys"),
+            ("command", "Help: all keys"),
+            ("options", "Settings"),
+            ("zoom", "Hide or show the left column"),
+        ];
+        let turkish = [
+            ("tema", "Renkler"),
+            ("renk", "Renkler"),
+            ("koyu", "Renkler: Weavr"),
+            ("güncelle", "Yeni sürüm ara…"),
+            ("sürüm", "Yeni sürüm ara…"),
+            ("sor", "Ekip paylaşımları"),
+            ("temizle", "Kabukla yeni sekme"),
+            ("çık", "Weavr'dan çık (her şey çalışmaya devam eder)"),
+            ("kapat", "Paneli kapat (terminali çalışmaya devam eder)"),
+            ("durdur", "Bu terminaldeki programı sonlandır…"),
+            ("boyut", "Kenarı sola taşı"),
+            ("pencere", "Yeni terminal…"),
+            ("aç", "Yeni terminal…"),
+            ("liste", "Çalışma alanları"),
+            ("ara", "Bu terminalde bul…"),
+            ("bağlantı", "Fare: tıkla, kopyala, kaydır"),
+            ("kopyala", "Fare: tıkla, kopyala, kaydır"),
+            ("yapıştır", "Yapıştır"),
+            ("giriş", "Ekip"),
+            ("davet", "Ekip"),
+            ("bildirim", "Ekrandaki mesajlar: kapat"),
+            ("sessiz", "Ses: kapat"),
+            ("proje", "Yeni çalışma alanı…"),
+            ("klasör", "Yeni çalışma alanı…"),
+            ("ad", "Bu terminali yeniden adlandır…"),
+            ("telefon", "Uzaktan erişim"),
+            ("kısayol", "Yardım: bütün tuşlar"),
+            ("komut", "Yardım: bütün tuşlar"),
+            ("seçenek", "Ayarlar"),
+            ("büyüt", "Sol sütunu gizle ya da göster"),
+        ];
+        let mut wrong = Vec::new();
+        for (language, words) in [("en", &english[..]), ("tr", &turkish[..])] {
+            for (word, wanted) in words {
+                let mut app = app(language);
+                app.on_keys(format!("\x02 {word}").as_bytes(), AREA);
+                let first = found(&app).first().map(|f| (*f).to_owned());
+                if first.as_deref() != Some(*wanted) {
+                    wrong.push(format!("{word}: {first:?}, not {wanted}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_switch_is_never_the_first_of_several() {
+        let mut app = app("en");
+        for word in ["open", "list", "key", "command"] {
+            app.on_keys(format!("\x02 {word}").as_bytes(), AREA);
+            assert!(!found(&app)[0].starts_with("F1 "), "{word}");
+            app.overlay = None;
+        }
+        app.on_keys(b"\x02 f1", AREA);
+        assert_eq!(found(&app)[0], "F1 opens the command list: switch off");
+    }
+
+    #[test]
+    fn without_a_left_column_the_list_begins_with_what_it_would_have() {
+        let mut app = app("en");
+        app.on_keys(b"\x02 ", Rect { width: 58, ..AREA });
+        let shown = rows(&app, (58, 24));
+        let at = |text: &str| shown.iter().position(|r| r.contains(text));
+        let (settings, leave) = (at("Settings  "), at("Leave Weavr"));
+        let split = at("New terminal…");
+        assert!(at("dev · shop-api") < settings, "{shown:#?}");
+        assert!(settings.is_some() && settings < split, "{shown:#?}");
+        assert!(leave.is_some() && leave < split, "{shown:#?}");
+    }
+
     #[test]
     fn a_tool_on_this_computer_is_started_by_its_name() {
         let mut app = app("en");
@@ -764,7 +978,6 @@ mod tests {
         let effects = app.on_keys(b"\r", AREA);
         let starts = |e: &Effect| matches!(e, Effect::Start { what, .. } if *what == tool);
         assert!(effects.iter().any(starts), "{effects:?}");
-        assert_eq!(app.settings.last_start.as_deref(), Some("antigravity"));
     }
 
     #[test]
@@ -782,10 +995,11 @@ mod tests {
     #[test]
     fn the_better_match_comes_first_and_every_word_counts() {
         assert_eq!(rank("close the tab", "", "close the"), Some(0));
-        assert_eq!(rank("rename the tab", "", "tab ren"), Some(1));
-        assert_eq!(rank("leave weavr", "quit exit", "ex"), Some(2));
-        assert_eq!(rank("leave weavr", "quit exit", "weavr quit"), Some(2));
-        assert_eq!(rank("workspaces", "", "space"), Some(3));
+        assert_eq!(rank("rename the tab", "", "tab ren"), Some(3));
+        assert_eq!(rank("leave weavr", "quit exit", "ex"), Some(4));
+        assert_eq!(rank("leave weavr", "quit exit", "weavr quit"), Some(1));
+        assert_eq!(rank("workspaces", "", "works"), Some(2));
+        assert_eq!(rank("workspaces", "", "space"), Some(5));
         assert_eq!(rank("split side", "", "spd"), None, "scattered letters");
         assert_eq!(rank("split side", "", "split x"), None);
         let mut app = app("en");
@@ -884,7 +1098,11 @@ mod tests {
                     | Action::GoToTab(_)
                     | Action::OpenWorkspace(_)
                     | Action::OpenPage(
-                        Page::Browsers | Page::Integrations | Page::TeamShares | Page::Asked
+                        Page::Browsers
+                            | Page::Integrations
+                            | Page::TeamShares
+                            | Page::Asked
+                            | Page::Colours
                     )
                     | Action::SetTheme(_)
                     | Action::SetLanguage(_)
@@ -893,6 +1111,7 @@ mod tests {
                     | Action::ToggleF1
                     | Action::Paste(_)
                     | Action::MouseHelp
+                    | Action::ShowUpdates
             );
             assert!(harmless, "{entry:?}");
         }

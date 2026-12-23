@@ -1,6 +1,7 @@
 //! `weavr ask @login/session`, `weavr inbox …` and `weavr conversation …` (`conversation-1`
 //! §4). The rules live in the local service and the relay; this surface says them.
 
+use std::io::IsTerminal;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -144,11 +145,16 @@ pub async fn ask_remote(
     timeout: u64,
 ) -> Outcome {
     let session = shared_session(conn, paths, m, target).await?;
+    if crate::team::shown_state(&session) == "no_agent" {
+        eprintln!("{}", m.get("ask.no_agent_there"));
+    }
     let request = Request::AskRemote {
         owner: text_field(&session, "owner"),
         alias: text_field(&session, "alias"),
         session_id: text_field(&session, "session_id"),
         text: question.to_owned(),
+        // A script or an agent looks for the answer itself.
+        tell: std::io::stdout().is_terminal(),
     };
     let sent = json_reply(conn, m, target, request).await?;
     let id = text_field(&sent, "request_id");
@@ -419,6 +425,17 @@ pub async fn inbox(
     }
 }
 
+/// Why an agent did not answer: a code, and behind it what its tool said.
+pub(crate) fn why_text(m: &Messages, detail: &str) -> String {
+    let (code, words) = detail.split_once(": ").unwrap_or((detail, ""));
+    let key = format!("inbox.why.{code}");
+    match (m.get(&key), words) {
+        (known, _) if known == key => printable(detail),
+        (known, "") => known,
+        (known, words) => format!("{known}: {}", printable(words)),
+    }
+}
+
 /// The approval card (WR-UI-03): who, from where, which capability, which session, what they
 /// ask, and what leaves if approved.
 fn print_card(m: &Messages, item: &Value) {
@@ -435,13 +452,24 @@ fn print_card(m: &Messages, item: &Value) {
     println!("{}", m.fmt("inbox.card", &borrowed));
     println!("? {}", printable_text(&text_field(item, "question")));
     match text_field(item, "status").as_str() {
-        "delivered" => println!(
-            "{}",
-            m.fmt(
-                "inbox.card_next_accept",
-                &[("id", &text_field(item, "request_id"))]
-            )
-        ),
+        "delivered" => {
+            let why = text_field(item, "detail");
+            if !why.is_empty() {
+                println!(
+                    "{}",
+                    m.fmt("inbox.card_back", &[("why", &why_text(m, &why))])
+                );
+                let id = text_field(item, "request_id");
+                println!("{}", m.fmt("inbox.card_back_next", &[("id", &id)]));
+            }
+            println!(
+                "{}",
+                m.fmt(
+                    "inbox.card_next_accept",
+                    &[("id", &text_field(item, "request_id"))]
+                )
+            );
+        }
         "running" => println!("{}", m.get("inbox.card_running")),
         // What left without its owner reading it first can be read afterwards.
         "sending" | "ready" | "answered" if !text_field(item, "draft").is_empty() => {

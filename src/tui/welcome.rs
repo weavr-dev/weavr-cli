@@ -118,6 +118,13 @@ impl App {
             .enumerate()
             .map(|(i, line)| (row(u16::from(i > 0)), line))
             .collect();
+        // Its button is in the left column. Without one there is the list behind `≡`, and a key.
+        let narrow = self.sidebar_area(area).is_none();
+        let list = "≡".to_owned();
+        let project = match narrow {
+            true => (&list, shortcut(TuiCommand::NewWorkspace)),
+            false => (&self.labels.new_workspace, None),
+        };
         let ways = [
             (
                 "tui.welcome.agent",
@@ -133,8 +140,8 @@ impl App {
             ),
             (
                 "tui.welcome.project",
-                &self.labels.new_workspace,
-                None,
+                project.0,
+                project.1,
                 Button::Workspace,
             ),
         ];
@@ -201,8 +208,8 @@ impl App {
         };
         self.welcomed(effects);
         match chosen {
-            Button::New => self.open_launcher(Where::Right, effects),
-            Button::Commands => self.open_commands(),
+            Button::New => self.open_launcher(Where::Right, area, effects),
+            Button::Commands => self.open_commands(area),
             Button::Workspace => self.act(Action::NewWorkspace, area, effects),
             Button::GotIt => {}
         }
@@ -465,10 +472,23 @@ mod tests {
     }
 
     #[test]
+    fn the_card_names_only_what_is_on_the_screen() {
+        let mut app = fresh("en");
+        let shown = rows(&app, (60, 20)).concat();
+        assert!(!shown.contains("[+ Workspace]"), "{shown}");
+        assert!(shown.contains("Open another project       ≡"), "{shown}");
+        assert!(shown.contains("Ctrl+B N"), "{shown}");
+        let hidden = |app: &App| !rows(app, SMALL).concat().contains("[+ Workspace]");
+        assert!(!hidden(&app));
+        app.settings.no_column = true;
+        assert!(hidden(&app));
+    }
+
+    #[test]
     fn the_card_is_whole_in_both_languages_and_absent_where_it_has_no_room() {
         for (language, _) in LANGUAGES {
             let app = fresh(language);
-            for size in [SMALL, (120, 35)] {
+            for size in [SMALL, (120, 35), (60, 20)] {
                 let card = app.welcome_card(whole(size)).unwrap();
                 let inner = card.outer.right() - 1;
                 let mut parts = card.texts.clone();

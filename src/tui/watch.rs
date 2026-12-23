@@ -1,7 +1,7 @@
 //! What each session's agent is doing, over time (`adapter-2` A-4–A-6): from one stage per
 //! second to "it finished" and "it needs you", each said once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use weavr_types::{Child, Stage};
@@ -74,6 +74,9 @@ pub enum News {
 #[derive(Debug, Default)]
 pub struct Watch {
     seen: HashMap<String, Seen>,
+    /// The sessions with an agent, also where its screen does not tell what it does; `None`
+    /// before the service said it once.
+    open: Option<HashSet<String>>,
 }
 
 /// An open agent.
@@ -164,6 +167,7 @@ impl Seen {
 impl Watch {
     /// Takes the latest samples of all agents; returns what the owner should hear about.
     pub fn observe(&mut self, samples: Vec<Sample>) -> Vec<(String, News)> {
+        self.open = Some(samples.iter().map(|s| s.session.clone()).collect());
         let present = |id: &String| samples.iter().any(|s| s.session == *id);
         self.seen.retain(|id, _| present(id));
         let mut news = Vec::new();
@@ -192,6 +196,12 @@ impl Watch {
     /// The agent in the session.
     pub fn of(&self, session: &str) -> Option<&Seen> {
         self.seen.get(session)
+    }
+
+    /// Whether the service said that no agent is open in the session.
+    pub fn none_in(&self, session: &str) -> bool {
+        let open = self.open.as_ref();
+        open.is_some_and(|open| !open.contains(session))
     }
 
     /// Whether a known agent runs in the session.

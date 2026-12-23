@@ -3,16 +3,20 @@
 
 use serde_json::Value;
 
+use std::collections::HashSet;
+
 use super::app::{App, Effect, Notice};
 use super::overlay::{Action, Item, Page, Purpose};
 use crate::commands::{printable, text_field};
 use crate::inbox::{ending, printable_text, source_label, waiting};
 use crate::ipc::Request;
-use crate::output::ago;
+use crate::output::{ago, now_ms};
 use crate::team::TeamShare;
 
 /// How many questions the page lists; older ones stay with `weavr conversation show`.
 const LISTED: usize = 12;
+/// A question lives a day. One that still waits after that is no longer pointed to.
+const LIVES_MS: i64 = 24 * 3600 * 1000;
 
 /// A question this computer sent, as the service lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +29,11 @@ pub struct Asked {
     pub answer: String,
     source: String,
     at_ms: i64,
+    /// Whether it ended and nobody has read that, in any surface; `None` from a service that
+    /// does not say it.
+    unread: Option<bool>,
+    /// A person asked it, not an agent.
+    tell: bool,
 }
 
 impl Asked {
@@ -39,6 +48,8 @@ impl Asked {
             answer: printable_text(&field("answer")),
             source: field("source"),
             at_ms: sent["created_ms"].as_i64().unwrap_or_default(),
+            unread: sent["unread"].as_bool(),
+            tell: sent["tell"].as_bool().unwrap_or_default(),
         }
     }
 
@@ -51,21 +62,65 @@ impl Asked {
     }
 }
 
-/// The questions of this computer, and which of them this window has to tell something about.
+/// The questions of this computer, and which of them there is something to tell about. The
+/// service keeps that; for one that does not, this window remembers its own.
 #[derive(Debug, Default)]
 pub struct Asking {
     /// The newest first.
     pub list: Vec<Asked>,
-    /// Asked in this window and not ended yet: an agent that asked waits for its answer itself.
+    /// Asked by a person and not ended yet: an agent that asked looks for its answer itself.
     here: Vec<String>,
-    /// Ended, and not looked at.
+    /// Ended, and not looked at; the newest last.
     unread: Vec<String>,
+    /// Read in this window: a list made before the service heard of it says nothing new.
+    read: HashSet<String>,
     reading: Option<String>,
+    /// The first list is how things already were.
+    started: bool,
 }
 
 impl Asking {
     fn get(&self, id: &str) -> Option<&Asked> {
         self.list.iter().find(|a| a.id == id)
+    }
+
+    /// How many ended and were not looked at.
+    pub fn unread(&self) -> usize {
+        self.unread.len()
+    }
+
+    /// Takes the open and the unread ones from a list that says which they are, and returns
+    /// those that are unread since now. `None` for a list that does not.
+    fn as_told(&mut self, now_ms: i64) -> Option<Vec<String>> {
+        if self.list.iter().any(|a| a.unread.is_none()) {
+            return None;
+        }
+        let ids = |which: &dyn Fn(&Asked) -> bool| -> Vec<String> {
+            let found = self.list.iter().rev().filter(|a| which(a));
+            found.map(|a| a.id.clone()).collect()
+        };
+        let open = |a: &Asked| waiting(&a.status) && a.tell && now_ms - a.at_ms < LIVES_MS;
+        let here = ids(&open);
+        let unread = ids(&|a| a.unread == Some(true) && !self.read.contains(&a.id));
+        let new = unread.iter().filter(|id| !self.unread.contains(id));
+        let new = new.cloned().collect();
+        (self.here, self.unread) = (here, unread);
+        Some(new)
+    }
+
+    /// The questions of this window that have ended since the last list.
+    fn as_seen_here(&mut self) -> Vec<String> {
+        let here = std::mem::take(&mut self.here);
+        // One that is not in the list was sent after the list was made.
+        let ended = |id: &String| self.get(id).is_some_and(|a| !waiting(&a.status));
+        let (ended, open): (Vec<String>, Vec<String>) = here.into_iter().partition(ended);
+        self.here = open;
+        // Whoever took it back knows.
+        let taken_back = |id: &String| self.get(id).is_some_and(|a| a.status == "cancelled");
+        let told = ended.into_iter().filter(|id| !taken_back(id));
+        let told: Vec<String> = told.collect();
+        self.unread.extend(told.iter().cloned());
+        told
     }
 }
 
@@ -84,7 +139,11 @@ impl App {
             return;
         }
         let title = self.texts.fmt("tui.input.ask", &[("target", &target)]);
-        self.ask_text_titled("ask", title, Purpose::Ask(Box::new(share)), typed);
+        let kind = match share.state.as_str() {
+            "no_agent" => "ask_owner",
+            _ => "ask",
+        };
+        self.ask_text_titled(kind, title, Purpose::Ask(Box::new(share)), typed);
     }
 
     pub(super) fn send_question(
@@ -106,6 +165,8 @@ impl App {
                     .fmt("tui.asked.sent", &[("target", &sent.target())]);
                 let id = sent.id.clone();
                 self.asking.here.push(id.clone());
+                // However soon it ends now, that is news.
+                self.asking.started = true;
                 self.asking.list.retain(|a| a.id != sent.id);
                 self.asking.list.insert(0, sent);
                 self.say_asked(id, said);
@@ -118,7 +179,7 @@ impl App {
         }
     }
 
-    /// Takes the service's list; `true` when something ended that was asked here.
+    /// Takes the service's list; `true` when something ended while the interface was open.
     pub fn questions_asked(&mut self, list: &Value) -> bool {
         self.asking.list = list
             .as_array()
@@ -126,35 +187,68 @@ impl App {
             .flatten()
             .map(Asked::read)
             .collect();
-        let here = std::mem::take(&mut self.asking.here);
-        let mut news = false;
-        for id in here {
-            let Some(asked) = self.asking.get(&id).cloned() else {
-                // Sent after the list was made.
-                self.asking.here.push(id);
+        let told = self.asking.as_told(now_ms());
+        let mut ended = told.unwrap_or_else(|| self.asking.as_seen_here());
+        // Whoever is reading it knows.
+        let reading = self.asking.reading.clone().filter(|id| self.reads(id));
+        ended.retain(|id| reading.as_ref() != Some(id));
+        self.asking.unread.retain(|id| reading.as_ref() != Some(id));
+        for id in &ended {
+            let Some(asked) = self.asking.get(id) else {
                 continue;
             };
-            if waiting(&asked.status) {
-                self.asking.here.push(id);
-                continue;
-            }
-            // Whoever took it back, or is reading it, knows.
-            if asked.status == "cancelled" || self.reads(&id) {
-                continue;
-            }
-            news = true;
             let key = match asked.status.as_str() {
                 "answered" => "tui.asked.answered",
                 _ => "tui.asked.not_answered",
             };
             let text = self.texts.fmt(key, &[("target", &asked.target())]);
-            self.asking.unread.push(id.clone());
-            self.say_asked(id, text);
+            self.say_asked(id.clone(), text);
+        }
+        // Read somewhere else: nothing here still calls for it.
+        let list = self.asking.list.iter();
+        let known = list.filter(|a| a.unread == Some(false) && !waiting(&a.status));
+        for id in known.map(|a| a.id.clone()).collect::<Vec<_>>() {
+            self.forget_answer_toast(&id);
         }
         if matches!(self.page(), Some((Page::Asked | Page::Answer, _))) {
             self.refresh_page();
         }
-        news
+        std::mem::replace(&mut self.asking.started, true) && !ended.is_empty()
+    }
+
+    /// The question whose end came while its window was open: the service has yet to hear that
+    /// it was read.
+    pub fn read_as_it_came(&self) -> Option<String> {
+        let asked = self.asking.get(self.asking.reading.as_deref()?)?;
+        (asked.unread == Some(true) && self.reads(&asked.id)).then(|| asked.id.clone())
+    }
+
+    /// The key for what waits: a teammate's question first, then the answers to one's own.
+    pub(super) fn open_waiting(&mut self, effects: &mut Vec<Effect>) {
+        match self.questions.waiting() {
+            0 if self.asking.unread() > 0 => self.open_answers(effects),
+            _ => self.read_question(None),
+        }
+    }
+
+    /// The answer nobody has read, or the list when there are several.
+    pub(super) fn open_answers(&mut self, effects: &mut Vec<Effect>) {
+        match self.asking.unread.as_slice() {
+            [id] => self.read_answer(id.clone(), effects),
+            _ => self.open_page(Page::Asked, effects),
+        }
+    }
+
+    /// What the status bar says of the answers nobody has read.
+    pub(super) fn unread_text(&self) -> Option<String> {
+        match self.asking.unread() {
+            0 => None,
+            1 => Some(self.texts.get("tui.status.answer")),
+            n => Some(
+                self.texts
+                    .fmt("tui.status.answers", &[("count", &n.to_string())]),
+            ),
+        }
     }
 
     fn reads(&self, id: &str) -> bool {
@@ -163,6 +257,10 @@ impl App {
     }
 
     pub(super) fn read_answer(&mut self, id: String, effects: &mut Vec<Effect>) {
+        let ended = self.asking.get(&id).is_some_and(|a| !waiting(&a.status));
+        if ended && self.asking.read.insert(id.clone()) {
+            effects.push(Effect::AnswerRead { id: id.clone() });
+        }
         self.asking.unread.retain(|u| *u != id);
         self.forget_answer_toast(&id);
         self.asking.reading = Some(id);
@@ -291,6 +389,7 @@ pub(super) fn request(share: &TeamShare, text: &str) -> Request {
         alias: share.alias.clone(),
         session_id: share.session_id.clone(),
         text: text.to_owned(),
+        tell: true,
     }
 }
 
@@ -400,6 +499,97 @@ mod tests {
         assert!(shown.contains(&app.texts.get("tui.asked.again")), "{shown}");
     }
 
+    /// As a service lists it that keeps what is unread.
+    fn told(id: &str, status: &str, unread: bool, tell: bool) -> Value {
+        let mut item = sent(id, status, (status == "answered").then_some("Port 8080"));
+        let now = now_ms();
+        for (key, value) in [
+            ("unread", json!(unread)),
+            ("tell", json!(tell)),
+            ("created_ms", json!(now)),
+        ] {
+            item[key] = value;
+        }
+        item
+    }
+
+    /// Asked, left, opened again: the service knows what is open and what nobody has read.
+    #[test]
+    fn an_answer_waits_for_a_window_that_was_not_there_when_it_was_asked() {
+        let mut app = app();
+        let open = told("r1", "pending_approval", false, true);
+        assert!(!app.questions_asked(&json!([open])));
+        assert_eq!(app.share_row(&app.team_shares[0]), "? @deniz/payments");
+        assert_eq!(app.unread_text(), None);
+
+        let answered = json!([told("r1", "answered", true, true)]);
+        assert!(app.questions_asked(&answered), "it came just now");
+        assert!(!app.questions_asked(&answered), "and is told once");
+        assert_eq!(app.share_row(&app.team_shares[0]), "✓ @deniz/payments");
+        assert_eq!(
+            app.unread_text().as_deref(),
+            Some("1 answer to read: Ctrl+B q")
+        );
+
+        // Another window that opens now says so too, without a bell for old news.
+        let mut later = self::app();
+        assert!(!later.questions_asked(&answered));
+        assert_eq!(later.share_row(&later.team_shares[0]), "✓ @deniz/payments");
+
+        // Read here: the service hears of it, and a list from before that changes nothing.
+        let mut effects = Vec::new();
+        app.on_team_share(0, &mut effects);
+        assert!(effects.contains(&Effect::AnswerRead { id: "r1".into() }));
+        assert!(window(&app).contains("Port 8080"));
+        app.overlay = None;
+        assert!(!app.questions_asked(&answered));
+        assert_eq!(app.unread_text(), None);
+
+        // The other window hears it from the service.
+        assert!(!later.questions_asked(&json!([told("r1", "answered", false, true)])));
+        assert_eq!(later.share_row(&later.team_shares[0]), "● @deniz/payments");
+    }
+
+    #[test]
+    fn an_answer_that_comes_while_its_question_is_open_is_read() {
+        let mut app = app();
+        app.questions_asked(&json!([told("r1", "pending_approval", false, true)]));
+        app.on_team_share(0, &mut Vec::new());
+        assert_eq!(app.read_as_it_came(), None);
+        assert!(!app.questions_asked(&json!([told("r1", "answered", true, true)])));
+        assert_eq!(app.read_as_it_came().as_deref(), Some("r1"));
+        assert_eq!(app.unread_text(), None);
+    }
+
+    #[test]
+    fn the_key_for_what_waits_leads_to_unread_answers() {
+        let mut app = app();
+        let one = told("r1", "answered", true, true);
+        app.questions_asked(&json!([one.clone()]));
+        app.open_waiting(&mut Vec::new());
+        assert!(window(&app).contains("Port 8080"));
+
+        let mut app = self::app();
+        app.questions_asked(&json!([told("r2", "declined", true, true), one]));
+        assert_eq!(
+            app.unread_text().as_deref(),
+            Some("2 answers to read: Ctrl+B q")
+        );
+        app.open_waiting(&mut Vec::new());
+        assert_eq!(window(&app).matches('✓').count(), 2, "{}", window(&app));
+    }
+
+    /// One that nobody ever ended, and one that an agent asked, point to nothing.
+    #[test]
+    fn a_question_of_yesterday_or_of_an_agent_leaves_the_row_alone() {
+        let mut app = app();
+        let mut old = told("r1", "pending_approval", false, true);
+        old["created_ms"] = json!(now_ms() - LIVES_MS);
+        let agents = told("r2", "pending_approval", false, false);
+        app.questions_asked(&json!([agents, old]));
+        assert_eq!(app.share_row(&app.team_shares[0]), "● @deniz/payments");
+    }
+
     /// An agent that asks waits for its answer itself: no bell and no sign for that.
     #[test]
     fn what_an_agent_asked_is_listed_but_not_told() {
@@ -421,6 +611,27 @@ mod tests {
         );
         let effects = typed(&mut app, "");
         assert!(matches!(&effects[..], [Effect::Ask { text, .. }] if text == "Which fields?"));
+    }
+
+    /// It can be asked all the same: its owner answers, or opens an agent there.
+    #[test]
+    fn whoever_asks_sees_first_that_no_agent_is_open_there() {
+        let mut app = app();
+        app.team_shares[0].state = "no_agent".into();
+        assert_eq!(app.share_row(&app.team_shares[0]), "– @deniz/payments");
+        let hint = |app: &App| match &app.overlay {
+            Some(Overlay::Input(input)) => input.hint.clone(),
+            other => panic!("{other:?}"),
+        };
+        app.on_team_share(0, &mut Vec::new());
+        assert!(
+            hint(&app).contains("No agent is open there"),
+            "{}",
+            hint(&app)
+        );
+        assert!(matches!(&typed(&mut app, "Hi")[..], [Effect::Ask { .. }]));
+        app.on_team_share(1, &mut Vec::new());
+        assert!(hint(&app).contains("goes to the agent there"));
     }
 
     #[test]

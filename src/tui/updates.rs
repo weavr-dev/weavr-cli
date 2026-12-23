@@ -7,7 +7,7 @@ use weavr_client::{Request, UpdateView};
 
 use super::app::{App, Effect};
 use super::form::{Does, Row};
-use super::overlay::Action;
+use super::overlay::{Action, Overlay, Page};
 use crate::messages::Messages;
 
 /// How often the interface asks the service whether a new version waits. That reads a file;
@@ -45,7 +45,31 @@ pub struct Updates {
     asked: Option<Instant>,
 }
 
+/// The text of what can be done about the version, and that: what was found is installed with
+/// the row that found it.
+fn next(view: &UpdateView) -> (&'static str, UpdateAsk) {
+    match view.available.is_some() && view.installed.is_none() {
+        true => ("tui.updates.install", UpdateAsk::Install),
+        false => ("tui.updates.look", UpdateAsk::Look),
+    }
+}
+
 impl App {
+    /// What the row about the version says, if there is one.
+    pub(super) fn update_name(&self) -> Option<String> {
+        let view = self.updates.view.as_ref()?;
+        Some(self.texts.get(next(view).0))
+    }
+
+    /// The settings at the row about the version.
+    pub(super) fn open_updates(&mut self, effects: &mut Vec<Effect>) {
+        self.open_page(Page::Settings, effects);
+        if let Some(Overlay::Form(form)) = &mut self.overlay {
+            let about = |row: &Row| matches!(row.does, Does::Open(Action::Update(_)));
+            form.selected = form.rows.iter().position(about).unwrap_or(form.selected);
+        }
+    }
+
     /// Whether it is time to ask the service again.
     pub(super) fn updates_due(&mut self, now: Instant) -> bool {
         let recent = |asked: Instant| now.saturating_duration_since(asked) < SEEN_EVERY;
@@ -138,11 +162,7 @@ impl App {
             ),
             _ => (running.to_owned(), texts.get("tui.updates.about_look")),
         };
-        // What was found is installed with the row that found it.
-        let (key, ask) = match view.available.is_some() && view.installed.is_none() {
-            true => ("tui.updates.install", UpdateAsk::Install),
-            false => ("tui.updates.look", UpdateAsk::Look),
-        };
+        let (key, ask) = next(view);
         let look = Row::new(texts.get(key), value, Does::Open(Action::Update(ask)));
         vec![
             Row::new(texts.get("tui.updates"), String::new(), Does::Heading),

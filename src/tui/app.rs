@@ -14,7 +14,7 @@ use weavr_types::{
 
 use super::asking::Asking;
 use super::browsers::Browsers;
-use super::ended::Endings;
+use super::ended::{Again, Endings};
 use super::find::HISTORY_LINES;
 use super::folders::{Completion, Inside};
 use super::hits::{self, Labels, Target};
@@ -76,6 +76,10 @@ pub enum Effect {
     TakeBack {
         id: String,
     },
+    /// An answer was opened: it is read now, in every surface.
+    AnswerRead {
+        id: String,
+    },
     Input {
         session: SessionId,
         bytes: Vec<u8>,
@@ -89,6 +93,7 @@ pub enum Effect {
     StartAgain {
         pane: PaneId,
         session: SessionId,
+        how: Again,
     },
     Terminate {
         session: SessionId,
@@ -367,7 +372,11 @@ pub struct App {
     /// Whether the service's sessions were listed since this workspace was opened.
     synced: bool,
     /// When a key was last pressed.
-    typed_at: Option<std::time::Instant>,
+    pub(super) typed_at: Option<std::time::Instant>,
+    /// It has been said how an address is opened.
+    pub(super) told_of_links: bool,
+    /// The colours a list shows while one moves over them.
+    pub(super) shown_theme: Option<&'static str>,
     /// By name; the open one is always among them.
     workspaces: Vec<Workspace>,
     /// Workspace folders, the latest used first.
@@ -618,6 +627,8 @@ impl App {
             unattached: Vec::new(),
             synced: false,
             typed_at: None,
+            told_of_links: false,
+            shown_theme: None,
             workspaces: Vec::new(),
             recent: Vec::new(),
             going_to: None,
@@ -628,9 +639,10 @@ impl App {
 
     /// Draws with the theme from the settings, as far as the terminal can show it.
     pub fn colour(&mut self) {
+        let theme = self.shown_theme.unwrap_or(self.chosen_theme());
         self.theme = match self.colours {
-            Colours::Full if self.chosen_theme() == AUTO => theme::automatic(self.background),
-            Colours::Full => Theme::named(self.chosen_theme()),
+            Colours::Full if theme == AUTO => theme::automatic(self.background),
+            Colours::Full => Theme::named(theme),
             Colours::Few | Colours::None => Theme::default(),
         };
     }
@@ -886,6 +898,7 @@ impl App {
             effects.extend(self.on_typed(&typed, area));
         }
         self.note_prefix(now, any);
+        self.show_colours();
         effects
     }
 
@@ -962,7 +975,7 @@ impl App {
                     match self.session_in(pane) {
                         None => self.typed_on_empty(&bytes, &mut effects),
                         Some(_) => {
-                            if bytes == b"\r" && self.restart(pane, self.typed_at, &mut effects) {
+                            if bytes == b"\r" && self.enter_on_ended(pane, &mut effects) {
                                 continue;
                             }
                             if let Some(session) = self.running_session_in_focus() {
@@ -1053,7 +1066,7 @@ impl App {
                 }
             }
             TuiCommand::NewTab => self.start(What::Shell, Where::Tab, effects),
-            TuiCommand::NewTerminal => self.open_launcher(Where::Tab, effects),
+            TuiCommand::NewTerminal => self.open_launcher(Where::Tab, area, effects),
             TuiCommand::NextTab | TuiCommand::PreviousTab => {
                 let count = self.layout.tabs.len();
                 if count > 0 {
@@ -1087,9 +1100,9 @@ impl App {
                 self.open_page(Page::Team, effects);
             }
             TuiCommand::Settings => self.open_page(Page::Settings, effects),
-            TuiCommand::Question => self.read_question(None),
+            TuiCommand::Question => self.open_waiting(effects),
             TuiCommand::CutBrowsers => self.cut_browsers(effects),
-            TuiCommand::Commands => self.open_commands(),
+            TuiCommand::Commands => self.open_commands(area),
             TuiCommand::NewWorkspace => self.act(Action::NewWorkspace, area, effects),
             TuiCommand::RenameTerminal | TuiCommand::ShareTerminal => {
                 if let Some(id) = self.running_session_in_focus() {
@@ -1122,7 +1135,7 @@ impl App {
             .session_in(pane)
             .filter(|id| self.running(id).is_some())
             .cloned();
-        let mut items: Vec<Item> = self.restart_item(pane).into_iter().collect();
+        let mut items = self.restart_items(pane);
         if let Some(id) = &session {
             items.push(self.item("tui.menu.paste", Action::Paste(id.clone())));
         }
@@ -1147,6 +1160,9 @@ impl App {
             None => "tui.menu.close_ended",
         };
         items.push(self.item(close_text, close).apart());
+        if self.ended_in(pane).is_some() {
+            items.extend(self.close_ended_item());
+        }
         if let Some(id) = &session {
             items.push(self.item("tui.menu.terminate", Action::AskTerminate(id.clone())));
         }
@@ -1421,16 +1437,22 @@ impl App {
             Action::SplitStacked(pane) => on_pane(self, pane, TuiCommand::SplitStacked),
             Action::ClosePane(pane) => on_pane(self, pane, TuiCommand::ClosePane),
             Action::Paste(session) => effects.push(Effect::Paste { session }),
-            Action::Restart(pane) => drop(self.restart(pane, None, effects)),
+            Action::Restart(pane) => {
+                self.restart(pane, Again::FromTheStart, None, effects);
+            }
+            Action::Continue(pane) => {
+                self.restart(pane, Again::GoingOn, None, effects);
+            }
+            Action::ContinueAll => self.continue_all(effects),
+            Action::ChooseToContinue => self.choose_to_go_on(),
+            Action::NoneContinues => self.none_goes_on(effects),
+            Action::CloseEndedTabs => self.close_ended_tabs(effects),
             Action::NewTab => self.command(TuiCommand::NewTab, area, effects),
             Action::NewTerminal(pane) => {
                 self.focus(pane);
-                self.open_launcher(Where::Right, effects);
+                self.open_launcher(Where::Right, area, effects);
             }
-            Action::Start(what, place) => {
-                self.start(what, place, effects);
-                self.remember_start(what, effects);
-            }
+            Action::Start(what, place) => self.start(what, place, effects),
             Action::RenameTab(index) => {
                 if let Some(tab) = self.layout.tabs.get(index) {
                     let title = tab.title.clone().unwrap_or_default();
@@ -1537,6 +1559,7 @@ impl App {
             }
             Action::ForgetWorkspace(path) => effects.push(Effect::ForgetWorkspace { path }),
             Action::OpenPage(page) => self.open_page(page, effects),
+            Action::ShowUpdates => self.open_updates(effects),
             Action::Copy(text) => {
                 self.notice = Some(Notice::Copied(text.chars().count()));
                 effects.push(Effect::Copy { text });
@@ -1558,6 +1581,7 @@ impl App {
             Action::AskInvite => self.ask_text("invite", Purpose::InviteLogin, "@"),
             Action::OpenInvite => effects.push(Effect::ChangeTeam(Change::Invite(None))),
             Action::SetTheme(id) => {
+                self.shown_theme = None;
                 self.settings.theme = Some(id.to_owned());
                 self.colour();
                 if self.asks_background() {
@@ -1731,10 +1755,11 @@ impl App {
         let inputs = self.keys.flush_pending();
         self.note_prefix(std::time::Instant::now(), true);
         if inputs.is_empty() {
-            Vec::new()
-        } else {
-            self.on_typed(&inputs, area)
+            return Vec::new();
         }
+        let effects = self.on_typed(&inputs, area);
+        self.show_colours();
+        effects
     }
 
     /// Whether `Ctrl+B` was pressed and the next key is read as a command.
@@ -1944,7 +1969,10 @@ impl App {
 
     /// Everything to click outside the panes.
     pub fn targets(&self, area: Rect) -> Vec<(Rect, Target)> {
-        let mut targets = hits::buttons_of(self.status_bar(area).right);
+        let bar = self.status_bar(area);
+        let mut targets = hits::buttons_of(bar.right);
+        // On a single line the bar and the left column share a row.
+        targets.extend(bar.said.into_iter().filter(|_| area.height > 1));
         if let Some(column) = self.sidebar_area(area) {
             let width = hits::width(&self.labels.weavr).min(column.width);
             let button = Rect::new(column.x, column.y, width, 1);
@@ -2058,6 +2086,11 @@ impl App {
             }
             return effects;
         }
+        if event.kind == MouseKind::Press(MouseButton::Left)
+            && self.new_pressed_again(area, at, &mut effects)
+        {
+            return effects;
+        }
         if let Some(open) = &mut self.overlay {
             match event.kind {
                 MouseKind::Press(_) => {
@@ -2099,7 +2132,8 @@ impl App {
             }
             return;
         }
-        if self.press_on_toast(button, area, (col, row), effects)
+        if (button == MouseButton::Left && self.press_on_offer(area, (col, row), effects))
+            || self.press_on_toast(button, area, (col, row), effects)
             || self.press_on_welcome(button, area, (col, row), effects)
         {
             return;
@@ -2315,6 +2349,15 @@ impl App {
             }
             // Only while a window is open, and then `on_mouse_at` has it.
             Target::Press(_) => return,
+            Target::Updates => {
+                self.open_updates(effects);
+                return;
+            }
+            Target::Answers => {
+                self.open_answers(effects);
+                return;
+            }
+            Target::Do(command) => (None, command),
             Target::NewTab => (None, TuiCommand::NewTerminal),
             Target::Commands => (None, TuiCommand::Commands),
             Target::Help => (None, TuiCommand::Help),
@@ -2354,6 +2397,12 @@ impl App {
                 if let Some(selection) = &mut self.selection {
                     let (col, row) = clamp_into(selection.inner, event.col, event.row);
                     selection.head = (row, col);
+                }
+                if let Some(Selection { session, inner, .. }) = &self.selection
+                    && self.selected_text().is_none()
+                {
+                    let (session, inner) = (session.clone(), *inner);
+                    self.explain_link(&session, inner, (event.col, event.row));
                 }
                 let text = self.selected_text();
                 if text.is_some() {
@@ -3376,7 +3425,7 @@ mod tests {
         let (mut app, left, _) = split_app();
         app.layout.tabs[0].focus = left;
         app.act(Action::RenameSession(sid('a')), AREA, &mut Vec::new());
-        assert!(app.on_keys(b" x\r", AREA).is_empty());
+        assert!(app.on_keys(b"\x1b[F x\r", AREA).is_empty());
         let Some(Overlay::Input(input)) = &app.overlay else {
             panic!("closed")
         };
@@ -3406,7 +3455,7 @@ mod tests {
             }]
         };
         assert_eq!(
-            app.on_keys(" servisi\r".as_bytes(), AREA),
+            app.on_keys("\x1b[F servisi\r".as_bytes(), AREA),
             said("Ödeme servisi")
         );
         assert!(app.overlay.is_none());
@@ -3416,7 +3465,7 @@ mod tests {
         };
         open(&mut app);
         assert!(
-            app.on_keys(format!("{}\r", "x".repeat(160)).as_bytes(), AREA)
+            app.on_keys(format!("{}\r", "x".repeat(161)).as_bytes(), AREA)
                 .is_empty()
         );
         let Some(Overlay::Input(input)) = &app.overlay else {
@@ -3576,6 +3625,7 @@ mod tests {
                 of: of.into(),
                 up: Some(root.into()),
                 folders: names.iter().map(folder).collect(),
+                projects: Default::default(),
             });
         };
         see(&mut app, &of, &["shop-api", "shop-web"]);

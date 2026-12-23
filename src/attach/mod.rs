@@ -97,7 +97,7 @@ async fn pump(mut reader: AttachReader, mut writer: AttachWriter, mut size: (u16
                 }
                 // This window's terminal keeps its own size; the screen that follows is cut.
                 Some(AttachEvent::Resized { .. }) => {}
-                Some(AttachEvent::Ended { exit_code }) => break End::Ended(exit_code),
+                Some(AttachEvent::Ended { exit_code, .. }) => break End::Ended(exit_code),
                 None => break End::ConnectionLost,
             },
             pressed = keys.recv() => {

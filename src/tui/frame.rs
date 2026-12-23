@@ -3,11 +3,12 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Paragraph;
 
 use super::app::{App, Notice};
 use super::hits::{Labels, Target, clip, contains, width};
+use super::keys::TuiCommand;
 use super::overlay::{HINT_GAP, Key, hint_key};
 use crate::ipc::LinkState;
 
@@ -22,6 +23,8 @@ pub type Hint = (Rect, String, Option<Target>);
 pub struct StatusBar {
     pub row: Rect,
     pub left: (Rect, String),
+    /// The words of the left part that lead somewhere.
+    pub said: Vec<(Rect, Target)>,
     pub right: Vec<Hint>,
 }
 
@@ -92,8 +95,8 @@ pub fn hints(area: Rect, labels: &Labels, f1: bool) -> Vec<Hint> {
     right_aligned(row, chosen.unwrap_or_default())
 }
 
-/// What can be pressed after the prefix.
-fn armed_hints(row: Rect, labels: &Labels, cancel: &str) -> Vec<Hint> {
+/// What can be pressed after the prefix, as much of it as leaves `left` columns.
+fn armed_hints(row: Rect, labels: &Labels, cancel: &str, left: u16) -> Vec<Hint> {
     let text = |t: String| (t, None);
     let mut parts = vec![
         text("Space ".to_owned()),
@@ -102,10 +105,24 @@ fn armed_hints(row: Rect, labels: &Labels, cancel: &str) -> Vec<Hint> {
         (labels.help.clone(), Some(Target::Help)),
         text(format!("  {cancel} ")),
     ];
-    if total(&parts) + LEFT_LEAST > row.width {
-        parts.clear();
+    // From the right, a key with what it does at a time.
+    for kept in [4, 2, 0] {
+        if total(&parts) + left > row.width {
+            parts.truncate(kept);
+        }
     }
     right_aligned(row, parts)
+}
+
+/// Between two things the left part says.
+const BETWEEN: &str = " · ";
+
+/// Something the left part says, and where a click on it leads.
+type Said = (String, Target);
+
+fn joined(parts: &[Said]) -> String {
+    let texts: Vec<&str> = parts.iter().map(|(text, _)| text.as_str()).collect();
+    texts.join(BETWEEN)
 }
 
 fn last_row(area: Rect) -> Rect {
@@ -135,6 +152,8 @@ impl App {
             }
             right_aligned(row, parts)
         };
+        // Where there is no left column, nothing else says where one is.
+        let named = area.width >= ROOMY || self.sidebar_area(area).is_none();
         let window = self.window_name(area.width >= ROOMY);
         let find = self.find_hints(row.width).filter(|_| window.is_none());
         let finding = find.is_some();
@@ -142,7 +161,9 @@ impl App {
             None if finding => right_aligned(row, find.unwrap_or_default()),
             Some((_, keys)) => said(keys),
             None if self.prefix_armed() => {
-                armed_hints(row, &self.labels, &texts.get("tui.keys.armed"))
+                // The words themselves, a column on each side and one before the hints.
+                let left = width(&texts.get("tui.status.armed")) + 3;
+                armed_hints(row, &self.labels, &texts.get("tui.keys.armed"), left)
             }
             None => hints(area, &self.labels, self.f1_is_ours()),
         };
@@ -152,17 +173,30 @@ impl App {
             ..row
         };
         let space = room.width.saturating_sub(1);
+        let mut said = Vec::new();
         let text = match (&self.notice, window) {
             (Some(notice), Some(_)) => self.notice_text(notice),
             (None, Some((title, _))) if !title.is_empty() => title,
             (None, None) if finding => texts.get("tui.find.name"),
             _ if self.prefix_armed() => texts.get("tui.status.armed"),
             (Some(notice), None) => self.notice_text(notice),
-            _ => self.situation(area.width >= ROOMY, space),
+            _ => {
+                let parts = self.situation(named, space);
+                let mut x = room.x + 1;
+                for (text, target) in &parts {
+                    let left = room.right().saturating_sub(x);
+                    let rect = Rect::new(x, row.y, width(text).min(left), 1);
+                    said.push((rect, *target));
+                    x = x.saturating_add(width(text) + width(BETWEEN));
+                }
+                said.retain(|(rect, _)| rect.width > 0);
+                joined(&parts)
+            }
         };
         StatusBar {
             row,
             left: (room, format!(" {}", clip(&text, space))),
+            said,
             right,
         }
     }
@@ -205,46 +239,58 @@ impl App {
     }
 
     /// How things are, in at most `room` columns; the workspace's name gives way first.
-    fn situation(&self, name: bool, room: u16) -> String {
+    fn situation(&self, name: bool, room: u16) -> Vec<Said> {
         let texts = &self.texts;
         let open = self.open_workspace();
         let running = self.workspace_running(open).to_string();
-        let mut parts = vec![texts.fmt("tui.status.running", &[("running", &running)])];
+        let running = texts.fmt("tui.status.running", &[("running", &running)]);
+        let mut parts = vec![(running, Target::MoreTerminals)];
+        let question = Target::Do(TuiCommand::Question);
         match self.questions.waiting() {
             0 => {}
-            1 => parts.push(texts.get("tui.status.question")),
+            1 => parts.push((texts.get("tui.status.question"), question)),
             n => {
-                let waiting = n.to_string();
-                parts.push(texts.fmt("tui.status.questions", &[("waiting", &waiting)]));
+                let waiting = [("waiting", &*n.to_string())];
+                parts.push((texts.fmt("tui.status.questions", &waiting), question));
             }
         }
-        let wanting = self.wanting_text();
-        let both = |w: &String| width(&parts.join(" · ")) + 3 + width(w) <= room;
-        if self.questions.waiting() == 0 || wanting.as_ref().is_some_and(both) {
-            parts.extend(wanting);
+        // The first of these is always said, another one where both have room.
+        let taken = |parts: &[Said]| width(&joined(parts)) + width(BETWEEN);
+        let mut said = self.questions.waiting() > 0;
+        let others = [
+            (self.unread_text(), Target::Answers),
+            (self.wanting_text(), Target::Do(TuiCommand::Attention)),
+        ];
+        for (text, target) in others {
+            let Some(text) = text else { continue };
+            if !said || taken(&parts) + width(&text) <= room {
+                parts.push((text, target));
+                said = true;
+            }
         }
         if self.team.account.is_some()
             && matches!(self.team.link, Some(LinkState::Disconnected { .. }))
         {
-            parts.push(texts.get("tui.status.offline"));
+            parts.push((texts.get("tui.status.offline"), Target::Team));
         }
         // The least pressing of all: only where nothing else has to go for it.
         let ready = texts.get("tui.updates.status");
-        let taken = width(&parts.join(" · ")) + 3 + width(&ready);
-        if self.update_ready() && taken <= room {
-            parts.push(ready);
+        if self.update_ready() && taken(&parts) + width(&ready) <= room {
+            parts.push((ready, Target::Updates));
         }
-        // What waits says more than how many run.
-        if parts.len() > 1 && width(&parts.join(" · ")) > room {
+        // A few letters of a name say nothing, and the hints stand close by.
+        let named = |parts: &[Said]| name && taken(parts) + 8 <= room;
+        // What waits says more than how many run, and so does where one is.
+        let for_name = !named(&parts) && named(&parts[1..]);
+        if parts.len() > 1 && (for_name || width(&joined(&parts)) > room) {
             parts.remove(0);
         }
-        let rest = parts.join(" · ");
-        let left = room.saturating_sub(width(&rest) + 3);
-        // A few letters of it say nothing, and the hints stand close by.
-        if !name || left < 8 {
-            return rest;
+        let left = room.saturating_sub(taken(&parts));
+        if name && left >= 8 {
+            let name = clip(&self.workspace_name(open), left);
+            parts.insert(0, (name, Target::AllWorkspaces));
         }
-        format!("{} · {rest}", clip(&self.workspace_name(open), left))
+        parts
     }
 
     pub(super) fn render_status(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -253,6 +299,12 @@ impl App {
         frame.render_widget(Paragraph::new("").style(style), bar.row);
         let (rect, text) = bar.left;
         frame.render_widget(Paragraph::new(text).style(style), rect);
+        // Where one is and how many run is no news.
+        let news = |t: &Target| !matches!(t, Target::AllWorkspaces | Target::MoreTerminals);
+        for (rect, _) in bar.said.iter().filter(|(_, target)| news(target)) {
+            let bold = Style::default().add_modifier(Modifier::BOLD);
+            frame.buffer_mut().set_style(*rect, bold);
+        }
         self.render_find(frame, rect);
         for (rect, text, target) in bar.right {
             let style = match target {
@@ -272,6 +324,7 @@ mod tests {
     use weavr_types::{Layout, PaneId, SessionId, SplitDir};
 
     use super::super::app::Effect;
+    use super::super::overlay::Page;
     use super::super::view;
     use super::super::watching::questions_in;
     use super::*;
@@ -306,13 +359,17 @@ mod tests {
     #[test]
     fn the_two_parts_of_the_status_bar_never_overlap() {
         type Case = (&'static str, fn(&mut App));
-        let cases: [Case; 6] = [
+        let cases: [Case; 7] = [
             ("normal", |_| {}),
             ("questions", |app| {
                 let asked = |id| serde_json::json!({"request_id": id, "status": "delivered"});
                 let list = serde_json::json!([asked("r1"), asked("r2")]);
                 app.questions
                     .update(&questions_in(&list), std::time::Instant::now());
+            }),
+            ("answers", |app| {
+                let ended = |id| serde_json::json!({"request_id": id, "status": "answered", "unread": true});
+                app.questions_asked(&serde_json::json!([ended("r1"), ended("r2")]));
             }),
             ("notice", |app| {
                 app.notice = Some(Notice::Text("çok uzun bir haber ".repeat(9)));
@@ -357,6 +414,139 @@ mod tests {
         assert!(bar.contains("… · 1 running"), "{bar}");
         let bar = rows(&app, (80, 24)).pop().unwrap();
         assert!(bar.starts_with(" 1 running"), "no name: {bar}");
+    }
+
+    /// Presses the left button on `text` in the bar.
+    fn press(app: &mut App, cols: u16, text: &str) -> Vec<Effect> {
+        let bar = rows(app, (cols, 24)).pop().unwrap();
+        let at = bar.find(text).unwrap_or_else(|| panic!("no {text}: {bar}"));
+        let col = bar[..at].chars().count() + 1;
+        app.on_keys(format!("\x1b[<0;{};24M", col + 1).as_bytes(), whole(cols))
+    }
+
+    #[test]
+    fn what_the_bar_announces_is_opened_where_it_stands() {
+        for cols in [120, 80, 58] {
+            let mut app = app("en", "shop-api");
+            let list = serde_json::json!([{"request_id": "r1", "status": "delivered"}]);
+            app.questions
+                .update(&questions_in(&list), std::time::Instant::now());
+            app.questions.put_aside("r1", std::time::Instant::now());
+            press(&mut app, cols, "1 question waits");
+            let page = app.page().map(|p| p.0);
+            assert_eq!(page, Some(super::super::overlay::Page::Question), "{cols}");
+
+            let mut app = self::app("en", "shop-api");
+            app.team.account = Some(("deniz".into(), "https://weavr.test".into()));
+            app.team.link = Some(LinkState::Disconnected {
+                retry_in_secs: 5,
+                detail: String::new(),
+            });
+            press(&mut app, cols, "team offline");
+            let page = app.page().map(|p| p.0);
+            assert_eq!(page, Some(super::super::overlay::Page::Team), "{cols}");
+        }
+        // An answer leads to itself and several to their list, also beside a waiting question.
+        let ended = |id| {
+            let owner = ("deniz", "api");
+            serde_json::json!({"request_id": id, "owner": owner.0, "alias": owner.1,
+                "status": "answered", "answer": "8080", "unread": true})
+        };
+        for (cols, ids, asked, said, leads) in [
+            (58, &["r1"][..], false, "1 answer to read", Page::Answer),
+            (120, &["r1"][..], true, "1 answer to read", Page::Answer),
+            (
+                80,
+                &["r1", "r2"][..],
+                false,
+                "2 answers to read",
+                Page::Asked,
+            ),
+        ] {
+            let mut app = app("en", "shop-api");
+            if asked {
+                let list = serde_json::json!([{"request_id": "q1", "status": "delivered"}]);
+                app.questions
+                    .update(&questions_in(&list), std::time::Instant::now());
+                app.questions.put_aside("q1", std::time::Instant::now());
+            }
+            let list: Vec<_> = ids.iter().map(ended).collect();
+            app.questions_asked(&serde_json::json!(list));
+            press(&mut app, cols, said);
+            assert_eq!(app.page().map(|p| p.0), Some(leads), "{cols} {said}");
+        }
+        // What leads nowhere stays quiet, and so does the room behind the words.
+        let mut app = app("en", "shop-api");
+        press(&mut app, 58, " F1");
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn a_waiting_agent_is_gone_to_from_the_bar() {
+        use super::super::watch::Sample;
+        for (stage, said) in [
+            (weavr_types::Stage::Waiting, "1 needs you"),
+            (weavr_types::Stage::Idle, "1 finished"),
+        ] {
+            let mut app = app("en", "shop-api");
+            let pane = app.layout.new_tab("2");
+            app.assign(pane, sid('b'), "web".into(), 70, 20);
+            app.layout.active_tab = 0;
+            let folder = app.workspace.clone();
+            let sample = |stage| Sample {
+                session: sid('b').to_string(),
+                workspace: weavr_types::workspace_key(&folder),
+                folder: folder.clone(),
+                alias: "web".into(),
+                agent: "OpenCode".into(),
+                stage: Some(stage),
+                background: Some(Vec::new()),
+            };
+            // One look at a screen is not enough to be sure.
+            for stage in [weavr_types::Stage::Tool, stage, stage, stage] {
+                app.agents.observe(vec![sample(stage)]);
+            }
+            // The number that run gives way to the name, not the other way round.
+            for cols in [58, 48] {
+                let bar = rows(&app, (cols, 24)).pop().unwrap();
+                let whole = bar.starts_with(" shop-api · ") && bar.contains(said);
+                assert!(whole, "{cols}: {bar}");
+            }
+            press(&mut app, 80, said);
+            assert_eq!(app.layout.active_tab, 1, "{said}");
+        }
+    }
+
+    #[test]
+    fn without_a_left_column_the_bar_says_where_one_is() {
+        let bar = |app: &App, cols| rows(app, (cols, 24)).pop().unwrap();
+        let mut app = app("en", "shop-api");
+        for cols in [58, 40] {
+            let bar = bar(&app, cols);
+            assert!(bar.starts_with(" shop-api · 1 running "), "{bar}");
+        }
+        assert!(
+            bar(&app, 80).starts_with(" 1 running"),
+            "the column says it"
+        );
+        app.settings.no_column = true;
+        let shown = bar(&app, 80);
+        assert!(shown.starts_with(" shop-api · 1 running "), "{shown}");
+        let shown = bar(&self::app("en", "an-unusually-long-project-name"), 40);
+        assert!(shown.contains("… · 1 running "), "{shown}");
+        press(&mut app, 80, "shop-api");
+        let open = app.overlay.as_ref().map(|o| o.title().to_owned());
+        assert_eq!(open.as_deref(), Some("Workspaces"));
+    }
+
+    #[test]
+    fn after_the_prefix_the_bar_is_whole_in_a_narrow_window() {
+        for language in ["en", "tr"] {
+            let mut app = app(language, "shop-api");
+            app.on_keys(b"\x02", whole(58));
+            let bar = rows(&app, (58, 24)).pop().unwrap();
+            assert!(!bar.contains('…'), "{bar}");
+        }
     }
 
     #[test]

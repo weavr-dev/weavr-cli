@@ -5,7 +5,8 @@ use std::ops::Range;
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use super::hits::width;
@@ -16,13 +17,32 @@ use super::overlay::Key;
 pub struct Field {
     text: Vec<char>,
     cursor: usize,
+    /// All of the text is chosen: what is typed replaces it.
+    chosen: bool,
 }
 
 impl Field {
     pub fn new(text: &str) -> Field {
         let text: Vec<char> = text.chars().collect();
         let cursor = text.len();
-        Field { text, cursor }
+        Field {
+            text,
+            cursor,
+            chosen: false,
+        }
+    }
+
+    /// The same with all of the text chosen, for a value that is mostly replaced.
+    pub fn chosen(text: &str) -> Field {
+        let field = Field::new(text);
+        let chosen = !field.is_empty();
+        Field { chosen, ..field }
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.chosen = false;
     }
 
     pub fn value(&self) -> String {
@@ -35,6 +55,9 @@ impl Field {
 
     /// Inserts at the cursor; line breaks and other controls are left out.
     pub fn insert(&mut self, text: &str) {
+        if std::mem::take(&mut self.chosen) {
+            self.clear();
+        }
         for c in text.chars().filter(|c| !c.is_control()) {
             self.text.insert(self.cursor, c);
             self.cursor += 1;
@@ -45,6 +68,8 @@ impl Field {
     pub fn key(&mut self, key: Key) -> bool {
         match key {
             Key::Char(c) => self.insert(c.encode_utf8(&mut [0; 4])),
+            Key::Clear => self.clear(),
+            Key::Backspace | Key::Delete if self.chosen => self.clear(),
             Key::Backspace if self.cursor > 0 => {
                 self.cursor -= 1;
                 self.text.remove(self.cursor);
@@ -53,7 +78,11 @@ impl Field {
                 self.text.remove(self.cursor);
             }
             _ => {
+                let moves = [Key::Left, Key::Right, Key::Home, Key::End].contains(&key);
+                let chosen = moves && std::mem::take(&mut self.chosen);
                 self.cursor = match key {
+                    // From chosen text an arrow goes to its end on that side.
+                    Key::Left if chosen => 0,
                     Key::Left => self.cursor.saturating_sub(1),
                     Key::Right => (self.cursor + 1).min(self.text.len()),
                     Key::Home => 0,
@@ -72,7 +101,12 @@ impl Field {
         let hidden = (0..self.cursor).find(|from| before(*from) < rect.width);
         let start = hidden.unwrap_or(self.cursor);
         let shown: String = self.text[start..].iter().collect();
-        frame.render_widget(Paragraph::new(shown).style(style), rect);
+        let words = match self.chosen {
+            true => Style::default().add_modifier(Modifier::REVERSED),
+            false => Style::default(),
+        };
+        let line = Line::styled(shown, words);
+        frame.render_widget(Paragraph::new(line).style(style), rect);
         frame.set_cursor_position(Position::new(rect.x + before(start), rect.y));
     }
 }

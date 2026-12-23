@@ -27,9 +27,10 @@ pub struct Settings {
     /// F1 goes to the programs instead of opening the command list.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub f1_to_programs: bool,
-    /// What the last terminal was started with (`shell`, `claude-code`, …).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_start: Option<String>,
+    /// Tools that ended with the service, by their session: the line that offers to go on with
+    /// them was put away.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_continued: Vec<String>,
     /// The card of the first run has been seen.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub welcomed: bool,
@@ -72,7 +73,7 @@ mod tests {
             no_messages: true,
             no_column: true,
             f1_to_programs: true,
-            last_start: Some("opencode".into()),
+            not_continued: vec!["ses_1".into()],
             welcomed: true,
         };
         chosen.save(&paths).unwrap();

@@ -26,6 +26,7 @@ mod feature;
 mod id;
 mod layout;
 mod provider;
+mod started;
 mod state;
 mod time;
 
@@ -43,5 +44,6 @@ pub use layout::{
     pane_rects, split_border_at, workspace_key,
 };
 pub use provider::Provider;
+pub use started::{Continues, below_a_shell, tool_in};
 pub use state::{SessionState, TermSize};
 pub use time::iso8601_utc;

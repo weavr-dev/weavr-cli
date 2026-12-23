@@ -15,7 +15,7 @@ use super::app::{App, Notice};
 use super::hits::{self, Target, width};
 use super::overlay::{Action, Item, Page, wrap};
 use crate::commands::printable;
-use crate::inbox::printable_text;
+use crate::inbox::{printable_text, why_text};
 use crate::ipc::{QuestionView, QuestionWay};
 use crate::messages::Messages;
 use crate::output::now_ms;
@@ -82,6 +82,8 @@ pub struct Question {
     expires_ms: i64,
     /// Its answer was read from the agent's screen and wants a careful look.
     from_screen: bool,
+    /// Why an agent that tried gave no answer; it waits for its owner again.
+    back: Option<String>,
     /// Accepted, but the agent is busy or its owner is typing.
     queued: bool,
     /// Why the owner's last decision could not be carried out.
@@ -97,6 +99,11 @@ impl Question {
     fn complete(&self, now_ms: i64) -> bool {
         let named = [&self.from, &self.device, &self.alias];
         self.expires_ms > now_ms && named.iter().all(|name| !name.is_empty())
+    }
+
+    /// Whether an agent can take it; also where the service does not say how.
+    fn for_an_agent(&self) -> bool {
+        !matches!(self.way, Some(QuestionWay::Yourself | QuestionWay::None))
     }
 
     /// Changes when there is something new to see about the question.
@@ -160,6 +167,7 @@ fn shown(view: &QuestionView) -> Option<Question> {
         way: view.way,
         expires_ms: view.expires_ms,
         from_screen: view.detail.as_deref() == Some("from_screen"),
+        back: view.detail.clone().filter(|_| view.status == "delivered"),
         queued: view.queued,
         error: None,
     })
@@ -211,12 +219,22 @@ fn state_text(q: &Question, deciding: bool, texts: &Messages) -> String {
     }
     let login = [("login", q.from.as_str())];
     match &q.state {
-        State::Asked => match q.way {
-            Some(QuestionWay::Copy) => texts.get("tui.question.ask_copy"),
-            Some(QuestionWay::Yourself) => texts.get("tui.question.ask_yourself"),
-            Some(QuestionWay::None) => texts.get("tui.question.ask_none"),
-            _ => texts.fmt("tui.question.ask", &login),
-        },
+        State::Asked => {
+            let key = match q.way {
+                Some(QuestionWay::Copy) => "tui.question.ask_copy",
+                Some(QuestionWay::Yourself) => "tui.question.ask_yourself",
+                Some(QuestionWay::None) => "tui.question.ask_none",
+                _ => "tui.question.ask",
+            };
+            let ask = texts.fmt(key, &[login[0], ("alias", &q.alias)]);
+            match &q.back {
+                Some(why) => {
+                    let why = why_text(texts, why);
+                    format!("{} {ask}", texts.fmt("inbox.card_back", &[("why", &why)]))
+                }
+                None => ask,
+            }
+        }
         State::Draft(_) if q.from_screen => texts.get("inbox.card_from_screen"),
         State::Draft(_) => texts.get("tui.question.ready"),
         State::Sent(_) => texts.fmt("tui.question.answer_sent", &login),
@@ -230,11 +248,7 @@ fn state_text(q: &Question, deciding: bool, texts: &Messages) -> String {
         State::Ended(status, detail) => {
             let status = texts.get(&format!("inbox_state.{status}"));
             match detail {
-                Some(detail) => {
-                    let key = format!("tui.question.why.{detail}");
-                    let why = Some(texts.get(&key)).filter(|t| *t != key);
-                    format!("{status} ({})", why.unwrap_or_else(|| printable(detail)))
-                }
+                Some(detail) => format!("{status} ({})", why_text(texts, detail)),
                 None => status,
             }
         }
@@ -442,18 +456,25 @@ impl App {
         text.extend(gap(3));
         let choices: &[(&str, CardButton)] = match &q.state {
             _ if deciding => &[],
-            State::Asked if cut || !q.complete(now_ms) => &[
+            State::Asked if !q.complete(now_ms) => &[
                 ("read", CardButton::Read),
                 ("no", CardButton::No),
                 ("later", CardButton::Later),
             ],
-            State::Asked if q.way == Some(QuestionWay::Yourself) => &[
+            State::Asked if cut => &[
+                ("read", CardButton::Read),
+                ("write", CardButton::Write),
+                ("no", CardButton::No),
+                ("later", CardButton::Later),
+            ],
+            State::Asked if !q.for_an_agent() => &[
                 ("write", CardButton::Write),
                 ("no", CardButton::No),
                 ("later", CardButton::Later),
             ],
             State::Asked => &[
                 ("yes", CardButton::Yes),
+                ("write", CardButton::Write),
                 ("no", CardButton::No),
                 ("later", CardButton::Later),
             ],
@@ -499,10 +520,14 @@ impl App {
         let keyboard = texts.get("tui.question.keyboard");
         let end = buttons_row.right();
         let mut rows: Vec<(Rect, String)> = Vec::new();
-        if x + width(&keyboard) < end {
-            let at = end - width(&keyboard);
-            let place = Rect::new(at, buttons_row.y, width(&keyboard), 1);
-            rows.push((place, keyboard));
+        // Beside the buttons, or in the frame below them.
+        let (hint, line) = match x + width(&keyboard) <= end {
+            true => (keyboard, buttons_row.y),
+            false => (format!(" {keyboard} "), outer.bottom() - 1),
+        };
+        if width(&hint) <= inner_width {
+            let place = Rect::new(end - width(&hint), line, width(&hint), 1);
+            rows.push((place, hint));
         }
         let mut title = texts.fmt("tui.question.title", &[("login", &q.from)]);
         let list = &self.questions.list;
@@ -587,7 +612,7 @@ impl App {
         match &q.state {
             _ if deciding => {}
             State::Asked => {
-                if q.way != Some(QuestionWay::Yourself) {
+                if q.for_an_agent() {
                     items.push(decide("tui.question.menu.accept", Decision::Accept));
                 }
                 items.push(self.item("tui.question.menu.own", Action::OwnAnswer(q.id.clone())));
@@ -793,7 +818,7 @@ mod tests {
             ("live", "permissions you gave it"),
             ("copy", "You read the answer before"),
             ("yourself", "write the answer yourself"),
-            ("none", "No agent is open"),
+            ("none", "No agent is open in api"),
         ] {
             let mut app = app();
             let mut q = question("r1", "delivered");
@@ -805,12 +830,50 @@ mod tests {
         }
     }
 
+    fn buttons(app: &App, area: Rect) -> Vec<Target> {
+        let card = app.card(area).expect("no card");
+        card.buttons.iter().map(|b| b.2).collect()
+    }
+
+    /// Its owner can always write the answer. Yes is there only while an agent can take it.
+    #[test]
+    fn every_waiting_question_can_be_answered_by_hand() {
+        use CardButton::{Later, No, Read, Write, Yes};
+        let narrow = Rect::new(0, 0, 58, 24);
+        for language in ["en", "tr"] {
+            let (mut app, now) = (app(), Instant::now());
+            app.speak(Messages::for_language(language));
+            let mut q = question("r1", "delivered");
+            for (way, yes) in [("none", false), ("live", true), ("yourself", false)] {
+                q["way"] = way.into();
+                give(&mut app, &[q.clone()], now);
+                let all: &[_] = match yes {
+                    true => &[Yes, Write, No, Later],
+                    false => &[Write, No, Later],
+                };
+                let all: Vec<Target> = all.iter().map(|b| Target::Question(*b)).collect();
+                for area in [AREA, narrow] {
+                    assert_eq!(buttons(&app, area), all, "{language} {way} {area}");
+                }
+                app.on_keys(b"\x02q", AREA);
+                let accept = Action::Decide("r1".into(), Decision::Accept);
+                let offered = window(&app).items.iter().any(|i| i.action == accept);
+                assert_eq!(offered, yes, "{way}");
+                app.overlay = None;
+            }
+            q["question"] = "uzun soru ".repeat(60).into();
+            give(&mut app, &[q], now);
+            let long = [Read, Write, No, Later].map(Target::Question);
+            assert_eq!(buttons(&app, AREA), long);
+        }
+    }
+
     /// There is no Yes where no agent could answer; its owner writes the answer.
     #[test]
     fn a_question_no_agent_can_answer_is_answered_by_hand() {
         let (mut app, now) = (app(), Instant::now());
         let mut q = question("r1", "delivered");
-        q["way"] = "yourself".into();
+        q["way"] = "none".into();
         give(&mut app, &[q], now);
         let buttons = app.card(AREA).unwrap().buttons;
         let yes = Target::Question(CardButton::Yes);
@@ -1044,6 +1107,19 @@ mod tests {
         assert!(card.title.contains("2 of 3"), "{}", card.title);
     }
 
+    /// The tool could not answer: the question waits again, and says why.
+    #[test]
+    fn a_question_that_comes_back_says_why() {
+        let (mut app, start) = (app(), Instant::now());
+        give(&mut app, &[question("r1", "running")], start);
+        let mut back = question("r1", "delivered");
+        back["detail"] = "provider_error: Key limit exceeded".into();
+        assert!(give(&mut app, &[back], start), "its owner hears of it");
+        let rows = app.card(AREA).unwrap().rows;
+        let text: Vec<String> = rows.into_iter().map(|(_, t)| t).collect();
+        assert!(text.join(" ").contains("Key limit exceeded"), "{text:?}");
+    }
+
     #[test]
     fn an_answer_that_failed_is_told_and_one_ended_before_is_not() {
         let (mut app, start) = (app(), Instant::now());
@@ -1059,7 +1135,7 @@ mod tests {
                 .unwrap()
                 .rows
                 .iter()
-                .any(|(_, t)| t.contains("timed_out"))
+                .any(|(_, t)| t.contains("did not answer in time"))
         );
         // It stays after the service stops listing it, until its owner closes it.
         give(&mut app, &[], start);

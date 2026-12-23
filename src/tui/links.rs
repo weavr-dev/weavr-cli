@@ -261,10 +261,33 @@ impl App {
         true
     }
 
+    /// A plain click on an address: the first one is told what opens it.
+    pub(super) fn explain_link(&mut self, id: &SessionId, inner: Rect, at: (u16, u16)) {
+        if !self.told_of_links && matches!(self.link_at(id, inner, at), Some(Link::Whole(_))) {
+            self.told_of_links = true;
+            self.notice = Some(Notice::Text(self.texts.get("tui.link.how")));
+        }
+    }
+
     pub(super) fn open_link(&mut self, address: String, effects: &mut Vec<Effect>) {
         let said = self.texts.fmt("tui.link.opening", &[("address", &address)]);
         self.notice = Some(Notice::Text(said));
         effects.push(Effect::OpenLink { address });
+    }
+
+    /// The addresses in sight in the pane with the keyboard, the lowest first.
+    pub(super) fn links_in_focus(&self, area: Rect) -> Vec<String> {
+        let focus = self.focused_pane();
+        let shown = self.shown_panes(area).into_iter();
+        let mut here = shown.filter(|s| Some(s.pane) == focus);
+        let found = here.next().and_then(|shown| {
+            let session = self.sessions.get(self.session_in(shown.pane)?)?;
+            let view = (shown.inner.width, shown.inner.height);
+            Some(in_sight(session.parser.screen(), view))
+        });
+        let mut found = found.unwrap_or_default();
+        found.truncate(OFFERED);
+        found
     }
 
     /// Adds the address under `at` to the menu of the pane there, or the last few in sight: the

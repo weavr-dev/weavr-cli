@@ -224,4 +224,29 @@ mod tests {
         app.layout.tabs[3].title = Some("web".into());
         assert_eq!(app.tab_label(3), "4 web");
     }
+
+    #[test]
+    fn a_new_name_replaces_the_old_one_when_typed() {
+        let old = numbered(3);
+        let (after, before) = (format!("{old}-2"), format!("web-{old}"));
+        for (keys, wanted) in [
+            // Typing or pasting replaces it, an arrow keeps it.
+            ("payments", "payments"),
+            ("\x1b[200~payments\x1b[201~", "payments"),
+            ("\x1b[C-2", after.as_str()),
+            ("\x1b[Dweb-", &before),
+            ("\x1b[Hweb-", &before),
+            // Backspace takes all of it, Ctrl+U whatever is there.
+            ("\x7fx", "x"),
+            ("\x1b[C-2\x15web", "web"),
+        ] {
+            let mut app = app();
+            app.on_keys(b"\x02r", AREA);
+            app.on_keys(keys.as_bytes(), AREA);
+            let Some(Overlay::Input(input)) = &app.overlay else {
+                panic!("no field");
+            };
+            assert_eq!(input.value(), wanted, "{keys:?}");
+        }
+    }
 }

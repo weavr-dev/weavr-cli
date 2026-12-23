@@ -372,6 +372,19 @@ impl Layout {
         pane
     }
 
+    /// Whether a pane shows the session, or its pane was closed while it went on.
+    pub fn has(&self, session: &SessionId) -> bool {
+        fn shown(node: &PaneNode, session: &SessionId) -> bool {
+            match node {
+                PaneNode::Leaf { session: here, .. } => here.as_ref() == Some(session),
+                PaneNode::Split { first, second, .. } => {
+                    shown(first, session) || shown(second, session)
+                }
+            }
+        }
+        self.is_background(session) || self.tabs.iter().any(|tab| shown(&tab.root, session))
+    }
+
     /// Whether `session` runs on without a pane because its pane was closed.
     pub fn is_background(&self, session: &SessionId) -> bool {
         self.background.contains(session)
@@ -387,6 +400,24 @@ impl Layout {
                 }
             });
         }
+    }
+
+    /// The sessions in the panes, tab by tab.
+    pub fn sessions(&self) -> Vec<SessionId> {
+        fn collect(node: &PaneNode, out: &mut Vec<SessionId>) {
+            match node {
+                PaneNode::Leaf { session, .. } => out.extend(session.clone()),
+                PaneNode::Split { first, second, .. } => {
+                    collect(first, out);
+                    collect(second, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        self.tabs
+            .iter()
+            .for_each(|tab| collect(&tab.root, &mut out));
+        out
     }
 
     /// Empties every pane whose session is not in `alive` (D-5).

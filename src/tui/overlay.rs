@@ -44,6 +44,8 @@ pub enum Key {
     Delete,
     PageUp,
     PageDown,
+    /// Ctrl+U: empties the field, as shells do with the line.
+    Clear,
     Char(char),
 }
 
@@ -102,6 +104,7 @@ pub fn decode(bytes: &[u8]) -> Vec<Key> {
             '\r' | '\n' => Key::Enter,
             '\t' => Key::Tab,
             '\u{8}' | '\u{7f}' => Key::Backspace,
+            '\u{15}' => Key::Clear,
             '\u{1b}' => match chars.next_if(|c| *c == '[' || *c == 'O') {
                 None => Key::Esc,
                 Some(_) => {
@@ -139,6 +142,8 @@ pub fn decode(bytes: &[u8]) -> Vec<Key> {
 pub enum Page {
     Team,
     Settings,
+    /// The colours by name.
+    Colours,
     Integrations,
     Question,
     /// Sharing: the window, and the people when they are many.
@@ -226,6 +231,14 @@ pub enum Action {
     Start(What, Where),
     /// Starts in a pane again what ended there.
     Restart(PaneId),
+    /// The same with the conversation it had.
+    Continue(PaneId),
+    /// Goes on with every tool that was open here when the service ended.
+    ContinueAll,
+    ChooseToContinue,
+    /// Every tab in which nothing runs.
+    CloseEndedTabs,
+    NoneContinues,
     RenameTab(usize),
     CloseTab(usize),
     ShowSession(SessionId),
@@ -241,6 +254,8 @@ pub enum Action {
     GoTo(SessionId),
     GoToTab(usize),
     ToggleF1,
+    /// Weavr's own version, in the settings.
+    ShowUpdates,
     /// What the mouse does, in the help.
     MouseHelp,
     OpenWorkspace(PathBuf),
@@ -266,6 +281,19 @@ pub enum Purpose {
 }
 
 impl Purpose {
+    /// Whoever opens the field mostly wants another value, not a longer one.
+    fn is_replaced(&self) -> bool {
+        use Purpose::{SessionDescription, SessionName, TabName, WorkspaceName};
+        matches!(
+            self,
+            SessionName(_)
+                | SessionDescription(_)
+                | TabName(_)
+                | WorkspaceName(_)
+                | Purpose::Server
+        )
+    }
+
     /// Its value is a message to somebody: pasted line breaks belong to it.
     pub(super) fn is_message(&self) -> bool {
         matches!(self, Purpose::OwnAnswer(_) | Purpose::Ask(_))
@@ -584,9 +612,12 @@ impl Input {
         Input {
             title,
             hint,
-            purpose,
             error: None,
-            field: Field::new(text),
+            field: match purpose.is_replaced() {
+                true => Field::chosen(text),
+                false => Field::new(text),
+            },
+            purpose,
             began: text.to_owned(),
             buttons: Default::default(),
             picker: None,
@@ -1067,7 +1098,8 @@ mod tests {
             };
             let outer = input.rect(area);
             assert_eq!(save.y, outer.bottom() - 2, "inside the border");
-            let saved = Outcome::Submit(Purpose::Server, "ab".into());
+            // The value it began with was chosen, so typing replaced it.
+            let saved = Outcome::Submit(Purpose::Server, "b".into());
             assert_eq!(overlay.click(area, save.right() - 1, save.y), saved);
             assert_eq!(overlay.click(area, cancel.x, cancel.y), Outcome::Close);
         }

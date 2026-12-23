@@ -257,3 +257,33 @@ fn the_menu_of_the_pane_opens_addresses_too() {
         opens("https://example.com/4")
     );
 }
+
+#[test]
+fn a_plain_click_on_an_address_says_once_how_to_open_it() {
+    let said = |app: &App| match &app.notice {
+        Some(Notice::Text(text)) => Some(text.clone()),
+        _ => None,
+    };
+    let mut app = app("see http://example.com/a for more");
+    click(&mut app, (0, 1), 0);
+    assert_eq!(said(&app), None, "beside it");
+    assert_eq!(click(&mut app, (0, 6), 0), []);
+    assert_eq!(said(&app).as_deref(), Some("Ctrl+click opens it."));
+    click(&mut app, (1, 1), 0);
+    click(&mut app, (0, 6), 0);
+    assert_eq!(said(&app), None, "once is enough");
+    // A program that has the mouse has the click, too.
+    let mut app = self::app("\x1b[?1000h\x1b[?1006hhttps://example.com/ and more");
+    click(&mut app, (0, 3), 0);
+    assert_eq!(said(&app), None);
+}
+
+#[test]
+fn choosing_text_of_an_address_only_copies_it() {
+    let mut app = app("see http://example.com/a for more");
+    mouse(&mut app, MouseKind::Press(MouseButton::Left), (0, 6), 0);
+    mouse(&mut app, MouseKind::Drag(MouseButton::Left), (0, 9), 0);
+    let effects = mouse(&mut app, MouseKind::Release(MouseButton::Left), (0, 9), 0);
+    assert!(matches!(effects[..], [Effect::Copy { .. }]));
+    assert!(matches!(app.notice, Some(Notice::Copied(_))));
+}
