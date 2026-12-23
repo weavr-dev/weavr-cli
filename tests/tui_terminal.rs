@@ -1147,6 +1147,48 @@ fn an_agent_whose_shell_still_runs_has_not_finished() {
     view.write_input(b"\x02d").unwrap();
 }
 
+/// `adapter-5` AC-4: a plan to approve is a question, and a view its owner opened while the agent
+/// works is not the end of its turn.
+#[test]
+fn an_agent_with_a_plan_to_approve_needs_its_owner_and_has_not_finished() {
+    let home = TestHome::new();
+    let work = home.path().join("proje");
+    std::fs::create_dir_all(&work).unwrap();
+    let agent = home.path().join("claude.exe");
+    let fake = fake_agent();
+    std::fs::copy(fake, &agent).unwrap();
+    let view = open_in_terminal(&home, &work);
+    let sees = |wanted: &str| {
+        assert!(
+            wait_until(Duration::from_secs(20), || view
+                .screen_text()
+                .contains(wanted)),
+            "never {wanted}:\n{}",
+            view.screen_text()
+        );
+    };
+    sees("  › cmd");
+    let mut output = view.subscribe();
+    let works = "*~Pondering~(1s)|esc~to~interrupt";
+    let settings = "────────|~~Settings~~Config|~~↓~to~navigate~·~esc~to~go~back";
+    let plan = "~Would~you~like~to~proceed?|~❯~1.~Yes,~and~use~auto~mode|~~~2.~Yes,~manually~approve~edits|~esc~to~cancel";
+    let command = format!(
+        "\"{}\" --fake-stages \"{works}\" \"{settings}\" \"{settings}\" \"{plan}\"\r",
+        agent.display()
+    );
+    view.write_input(command.as_bytes()).unwrap();
+    sees(" working ");
+    sees("esc to go back");
+    sees(" waiting ");
+    assert!(!view.screen_text().contains(" done "));
+    let mut rings = 0;
+    while let Ok(bytes) = output.try_recv() {
+        rings += bytes.iter().filter(|b| **b == 7).count();
+    }
+    assert_eq!(rings, 1, "for the question, not for a turn that ended");
+    view.write_input(b"\x02d").unwrap();
+}
+
 /// The way to an agent leads through its workspace, from the keyboard alone.
 /// A tool that was installed as a script starts from the window, is known by its name, and
 /// leaves a shell when it ends.
