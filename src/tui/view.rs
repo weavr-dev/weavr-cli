@@ -44,6 +44,7 @@ pub fn render(app: &App, frame: &mut Frame<'_>) {
     app.render_status(frame, area);
     render_card(app, frame, area);
     app.render_note(frame, area, &app.theme);
+    app.render_offer(frame, area);
     app.render_toasts(frame, area);
     if app.help {
         app.render_help(frame, windows);
@@ -258,10 +259,8 @@ fn pane_title(
     let scrolled = session.parser.screen().scrollback();
     let state = match session.ended {
         Some(_) if told => None,
-        Some(code) => {
-            let code = code.map_or_else(|| "?".to_owned(), |c| c.to_string());
-            Some(messages.fmt("tui.pane_exited", &[("code", &code)]))
-        }
+        Some(None) => Some(messages.get("tui.pane_ended")),
+        Some(Some(code)) => Some(messages.fmt("tui.pane_exited", &[("code", &code.to_string())])),
         None if scrolled > 0 => {
             Some(messages.fmt("tui.scrolled", &[("lines", &scrolled.to_string())]))
         }

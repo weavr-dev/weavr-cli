@@ -125,7 +125,10 @@ pub(super) fn ask_ending(
         }
         let (_, mut reader, _writer) = attached.into_split();
         loop {
-            if let AttachEvent::Ended { exit_code: code } = reader.next_event().await.ok()? {
+            if let AttachEvent::Ended {
+                exit_code: code, ..
+            } = reader.next_event().await.ok()?
+            {
                 let ended = Report::EndedElsewhere {
                     id,
                     alias,

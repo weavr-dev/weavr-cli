@@ -158,6 +158,7 @@ impl App {
     }
 
     /// How many terminals elsewhere wait, failed or have finished, with the more pressing sign.
+    /// An answer that nobody has read counts with those that finished.
     fn elsewhere(&self) -> Option<(usize, Mark)> {
         let here = self.terminal_in_focus().cloned();
         let all = self.terminals();
@@ -166,7 +167,11 @@ impl App {
         [Mark::Waiting, Mark::Failed, Mark::Done]
             .into_iter()
             .find_map(|mark| {
-                let count = marks.iter().filter(|m| **m == mark).count();
+                let answers = match mark {
+                    Mark::Done => self.asking.unread(),
+                    _ => 0,
+                };
+                let count = marks.iter().filter(|m| **m == mark).count() + answers;
                 (count > 0).then_some((count, mark))
             })
     }
@@ -322,6 +327,28 @@ mod tests {
         app.on_keys(b"\x02z", AREA);
         assert!(app.alone().is_none());
         assert!(rows(&app, AREA)[23].contains("only one pane"));
+    }
+
+    /// Without the left column the message is gone after a while; these two stay.
+    #[test]
+    fn an_unread_answer_shows_on_a_narrow_screen_until_it_is_read() {
+        let narrow = Rect::new(0, 0, 58, 24);
+        let answer = |unread| {
+            serde_json::json!([{"request_id": "r1", "owner": "deniz", "alias": "api",
+                "status": "answered", "answer": "Port 8080", "unread": unread, "tell": true}])
+        };
+        for language in ["en", "tr"] {
+            let mut app = app();
+            app.speak(crate::messages::Messages::for_language(language));
+            app.questions_asked(&answer(true));
+            let screen = rows(&app, narrow);
+            assert!(screen[0].starts_with("≡ 1✓"), "{}", screen[0]);
+            assert!(screen[23].contains("Ctrl+B q"), "{}", screen[23]);
+            app.questions_asked(&answer(false));
+            let screen = rows(&app, narrow);
+            assert!(screen[0].starts_with("≡   "), "{}", screen[0]);
+            assert!(!screen[23].contains("Ctrl+B q"), "{}", screen[23]);
+        }
     }
 
     #[test]

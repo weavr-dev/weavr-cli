@@ -272,11 +272,19 @@ fn what_is_wrong(e: &clap::Error, m: &Messages) -> String {
     }
 }
 
+/// Words for a command that are nothing like its name.
+const OTHER_NAMES: &[(&str, &str)] = &[("share", "grant"), ("unshare", "revoke")];
+
 /// What the person may have meant.
 fn tip(e: &clap::Error, m: &Messages, cmd: &clap::Command) -> Option<String> {
     let similar = detail(e, ContextKind::SuggestedSubcommand)
         .or_else(|| detail(e, ContextKind::SuggestedArg))
-        .map(|names| names.replace(", ", "', '"));
+        .map(|names| names.replace(", ", "', '"))
+        .or_else(|| {
+            let given = detail(e, ContextKind::InvalidSubcommand)?;
+            let (_, name) = OTHER_NAMES.iter().find(|(other, _)| *other == given)?;
+            Some((*name).to_owned())
+        });
     if let Some(names) = similar {
         return Some(m.fmt("help.error.similar", &[("names", &names)]));
     }
@@ -533,6 +541,16 @@ Seçenekler:
                 "weavr sesions",
                 "No such command: 'sesions'. Did you mean 'sessions'",
                 "Böyle bir komut yok: 'sesions'. Şunu mu demek istedin: 'sessions'",
+            ),
+            (
+                "weavr share",
+                "No such command: 'share'. Did you mean 'grant'?",
+                "Böyle bir komut yok: 'share'. Şunu mu demek istedin: 'grant'?",
+            ),
+            (
+                "weavr unshare",
+                "No such command: 'unshare'. Did you mean 'revoke'?",
+                "Böyle bir komut yok: 'unshare'. Şunu mu demek istedin: 'revoke'?",
             ),
             ("weavr ask api", "Missing: <QUESTION>.", "Eksik: <SORU>."),
             (

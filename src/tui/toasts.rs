@@ -174,7 +174,8 @@ impl App {
             return Vec::new();
         }
         let card = self.card(area).map(|c| c.outer);
-        let taken = [card, self.note_rect(area), self.welcome_rect(area)];
+        let offer = self.offer_rect(area);
+        let taken = [card, self.note_rect(area), self.welcome_rect(area), offer];
         let most = if area.height < LOW { 1 } else { MOST };
         let mut y = panes.y + 1;
         let mut shown = Vec::new();

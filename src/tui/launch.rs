@@ -8,10 +8,10 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
-use weavr_types::{Alias, PaneId, Provider, SplitDir};
+use weavr_types::{Alias, PaneId, Provider, SplitDir, below_a_shell};
 
 use super::app::{App, Effect};
-use super::hits::{clip, contains, width};
+use super::hits::{Target, clip, contains, width};
 use super::overlay::{Action, Key, Outcome, Overlay, key_in, title};
 use super::theme::Theme;
 use crate::messages::Messages;
@@ -26,38 +26,20 @@ pub enum What {
 }
 
 impl What {
-    /// Its name in the settings.
-    pub fn id(self) -> &'static str {
-        match self {
-            What::Shell => "shell",
-            What::Tool(tool) => tool.id(),
-        }
-    }
-
-    /// The program the service starts, and its arguments. A tool runs below a shell: one that
-    /// was installed as a script cannot be started directly on Windows, and when it ends the
-    /// shell is left. There it is started from where it was `found`: by its name alone, a file
-    /// of that name in the project would run instead. `shell` is the person's own elsewhere.
+    /// The program the service starts, and its arguments; `None` for the default shell.
     pub fn command(
         self,
         windows: bool,
         found: &Path,
         shell: Option<&str>,
     ) -> (Option<String>, Vec<String>) {
-        let What::Tool(tool) = self else {
-            return (None, Vec::new());
-        };
-        if windows {
-            // Behind `call` the shell leaves the quotes of a path with spaces alone.
-            let found = found.display().to_string();
-            let args = ["/d", "/k", "call", &found].map(str::to_owned);
-            return (Some("cmd.exe".to_owned()), args.to_vec());
+        match self {
+            What::Shell => (None, Vec::new()),
+            What::Tool(tool) => {
+                let (program, args) = below_a_shell(tool, windows, found, shell);
+                (Some(program), args)
+            }
         }
-        let tool = tool.program();
-        let shell = shell.filter(|s| !s.is_empty()).unwrap_or("/bin/sh");
-        let script = format!("{tool}; exec \"$0\" -i");
-        let args = ["-i", "-c", &script, shell].map(str::to_owned);
-        (Some(shell.to_owned()), args.to_vec())
     }
 }
 
@@ -101,7 +83,7 @@ pub enum Where {
 struct Choice {
     what: What,
     name: String,
-    /// The program's name, or that it is not installed.
+    /// The program's name, that it is not installed, or how else a shell is started.
     aside: String,
     offered: bool,
 }
@@ -336,18 +318,47 @@ impl Launcher {
 
 impl App {
     /// The window that asks what to start, opening at `place` unless another is chosen.
-    pub(super) fn open_launcher(&mut self, place: Where, effects: &mut Vec<Effect>) {
+    /// It begins with the shell: Enter, or the button once more, starts one.
+    pub(super) fn open_launcher(&mut self, place: Where, area: Rect, effects: &mut Vec<Effect>) {
         let place = match self.focused_pane() {
             Some(_) => place,
             None => Where::Tab,
         };
-        let last = self.settings.last_start.clone();
-        let launcher = self.launcher(place, last.as_deref());
+        let button = self.tab_bar(area).iter().any(|(_, t)| *t == Target::NewTab);
+        let again = match button {
+            true => {
+                let name = [("button", self.labels.new_tab.as_str())];
+                self.texts.fmt("tui.launch.again", &name)
+            }
+            false => String::new(),
+        };
+        let launcher = self.launcher(place, What::Shell, again);
         self.overlay = Some(Overlay::Launcher(launcher));
         effects.push(Effect::FindTools);
     }
 
-    fn launcher(&self, place: Where, wanted: Option<&str>) -> Launcher {
+    /// The left button on `[+ New]` while its window is open starts a shell at once.
+    pub(super) fn new_pressed_again(
+        &mut self,
+        area: Rect,
+        (col, row): (u16, u16),
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        let Some(Overlay::Launcher(open)) = &self.overlay else {
+            return false;
+        };
+        let (outer, _) = open.parts(self.window_area(area));
+        let place = open.place;
+        let button = self.target_at(area, col, row) == Some(Target::NewTab);
+        if !button || contains(outer, col, row) {
+            return false;
+        }
+        self.overlay = None;
+        self.start(What::Shell, place, effects);
+        true
+    }
+
+    fn launcher(&self, place: Where, wanted: What, again: String) -> Launcher {
         let texts: &Messages = &self.texts;
         let tools = Provider::ALL.into_iter().map(|tool| {
             // Not looked for yet: offered, and looked for again when it is started.
@@ -365,12 +376,12 @@ impl App {
         let mut choices = vec![Choice {
             what: What::Shell,
             name: texts.get("tui.launch.shell"),
-            aside: String::new(),
+            aside: again,
             offered: true,
         }];
         choices.extend(tools);
         choices.sort_by_key(|c| !c.offered);
-        let chosen = |c: &Choice| c.offered && Some(c.what.id()) == wanted;
+        let chosen = |c: &Choice| c.offered && c.what == wanted;
         let mut places = vec![(Where::Tab, texts.get("tui.launch.tab"))];
         if self.focused_pane().is_some() {
             places.push((Where::Right, texts.get("tui.launch.right")));
@@ -394,9 +405,11 @@ impl App {
     pub fn tools_found(&mut self, installed: Vec<Provider>) {
         self.installed = Some(installed);
         if let Some(Overlay::Launcher(open)) = &self.overlay {
-            let chosen = open.chosen().map(|c| c.what.id());
-            let place = open.place;
-            self.overlay = Some(Overlay::Launcher(self.launcher(place, chosen)));
+            let chosen = open.chosen().map_or(What::Shell, |c| c.what);
+            // The shell comes first, also in the new window.
+            let again = open.choices.first().map(|c| c.aside.clone());
+            let new = self.launcher(open.place, chosen, again.unwrap_or_default());
+            self.overlay = Some(Overlay::Launcher(new));
         }
     }
 
@@ -419,15 +432,6 @@ impl App {
         self.made.push(pane);
         effects.push(Effect::SaveLayout);
         effects.push(Effect::Start { pane, what });
-    }
-
-    /// The person chose this in the window: it is where the window begins next time.
-    pub(super) fn remember_start(&mut self, what: What, effects: &mut Vec<Effect>) {
-        let last = Some(what.id().to_owned());
-        if self.settings.last_start != last {
-            self.settings.last_start = last;
-            effects.push(Effect::SaveSettings);
-        }
     }
 
     /// Nothing could be started in `pane`; one that was opened for it goes again.
@@ -543,20 +547,40 @@ mod tests {
     }
 
     #[test]
-    fn a_number_starts_a_tool_and_the_window_begins_there_next_time() {
+    fn a_number_starts_a_tool() {
         let whole = area(80, 24);
         let mut app = app("en");
         let effects = app.on_keys(b"\x02C2", whole);
         assert_eq!(started(&effects), [What::Tool(Provider::Antigravity)]);
-        assert!(effects.contains(&Effect::SaveSettings));
-        assert_eq!(app.settings.last_start.as_deref(), Some("antigravity"));
-        let effects = app.on_keys(b"\x02C\r", whole);
-        assert_eq!(started(&effects), [What::Tool(Provider::Antigravity)]);
-        assert!(!effects.contains(&Effect::SaveSettings), "nothing changed");
-        // The habit is a tool that is gone: the shell again.
-        app.tools_found(Vec::new());
-        let effects = app.on_keys(b"\x02C\r", whole);
+    }
+
+    #[test]
+    fn its_texts_are_whole_in_a_narrow_window() {
+        for language in ["en", "tr"] {
+            let mut app = app(language);
+            app.on_keys(b"\x02C", area(58, 24));
+            let mut shown = screen(&app, (58, 24));
+            // The bar repeats the title and the keys, as much as fits.
+            shown.pop();
+            assert!(!shown.concat().contains('…'), "{language}: {shown:#?}");
+        }
+    }
+
+    #[test]
+    fn a_shell_is_a_second_click_or_enter_away_whatever_was_started_last() {
+        let mut app = app("en");
+        app.on_keys(b"\x02C2", area(80, 24));
+        let effects = app.on_keys(b"\x02C\r", area(80, 24));
         assert_eq!(started(&effects), [What::Shell]);
+        for size in [(120, 35), (80, 24), (58, 24)] {
+            let tabs = app.layout.tabs.len();
+            assert_eq!(started(&click(&mut app, "[+ New]", size)), []);
+            assert!(screen(&app, size).concat().contains("or [+ New] again"));
+            let effects = click(&mut app, "[+ New]", size);
+            assert_eq!(started(&effects), [What::Shell], "{size:?}");
+            assert_eq!(app.layout.tabs.len(), tabs + 1);
+            assert!(app.overlay.is_none());
+        }
     }
 
     #[test]
@@ -631,7 +655,10 @@ mod tests {
         assert_eq!(Path::new(&args[3]), there);
         let (program, args) = claude.command(false, there, Some("/bin/zsh"));
         assert_eq!(program.as_deref(), Some("/bin/zsh"));
-        assert_eq!(args, ["-i", "-c", "claude; exec \"$0\" -i", "/bin/zsh"]);
+        assert_eq!(
+            args,
+            ["-i", "-c", "claude \"$@\"; exec \"$0\" -i", "/bin/zsh"]
+        );
         assert_eq!(What::Shell.command(true, there, None), (None, Vec::new()));
         // It stands in a shell's command line, so nothing else may ever be in it.
         for tool in Provider::ALL {

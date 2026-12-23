@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use weavr_types::PaneId;
 
+use super::keys::TuiCommand;
 use super::overlay::Key;
 use super::questions::CardButton;
 use crate::messages::Messages;
@@ -88,6 +89,12 @@ pub enum Target {
     MoreTerminals,
     /// A hint of an open window that stands for this key.
     Press(Key),
+    /// What the status bar says, as the command that leads there.
+    Do(TuiCommand),
+    /// Weavr's own version, in the settings.
+    Updates,
+    /// The answers nobody has read.
+    Answers,
 }
 
 /// Columns `text` takes on the screen.

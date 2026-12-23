@@ -197,6 +197,13 @@ impl App {
         }
     }
 
+    /// An agent was opened or closed: the window says whether one is there.
+    pub fn refresh_share(&mut self) {
+        if matches!(self.page(), Some((Page::Share, _))) {
+            self.refresh_page();
+        }
+    }
+
     /// The window that shares: its values, and what the other side then can and cannot do.
     pub(super) fn share_form(&self) -> Form {
         let texts = &self.texts;
@@ -318,6 +325,12 @@ impl App {
         }
         let wide = consequences(texts, who.is_none(), what, endless, automatic);
         said.extend(wide.into_iter().map(|text| Said { text, wide: true }));
+        if let (true, ShareWhat::Session(id)) = (form.asks, what)
+            && self.agents.none_in(id)
+        {
+            let text = texts.fmt("tui.share.no_agent", &named);
+            said.push(Said { text, wide: true });
+        }
         window(rows, said)
     }
 
@@ -353,6 +366,7 @@ impl App {
             "busy" => "… ",
             "blocked" => "! ",
             "offline" => "○ ",
+            "no_agent" => "– ",
             _ => "● ",
         };
         format!("{sign}@{}/{}", share.owner, share.alias)
@@ -533,6 +547,47 @@ mod tests {
         );
         app.shared("x", Ok(()));
         assert!(app.overlay.is_none());
+    }
+
+    /// Allowed all the same: an agent may be opened there later.
+    #[test]
+    fn sharing_a_plain_shell_to_ask_its_agent_says_that_there_is_none() {
+        let mut app = app();
+        act(&mut app, Action::OpenShare(places()));
+        let warns = |app: &App| {
+            let Some(Overlay::Form(form)) = &app.overlay else {
+                panic!("no window")
+            };
+            let said = form.said.iter();
+            said.filter(|s| s.wide && s.text.contains("No agent is open in api"))
+                .count()
+        };
+        assert_eq!(warns(&app), 0, "nothing was heard of the agents yet");
+        app.agents_seen(Vec::new(), std::time::Instant::now());
+        app.refresh_share();
+        assert_eq!(warns(&app), 1);
+        // Not about those who may only see it, nor about a wider choice.
+        act(&mut app, Action::Choose(Choice::Asks));
+        assert_eq!(warns(&app), 0);
+        act(&mut app, Action::Choose(Choice::Asks));
+        act(&mut app, Action::Choose(Choice::Place(1)));
+        assert_eq!(warns(&app), 0);
+        act(&mut app, Action::Choose(Choice::Place(0)));
+
+        let sample = super::super::watch::Sample {
+            session: "ses_1".into(),
+            workspace: "c:/proje".into(),
+            folder: "C:/proje".into(),
+            alias: "api".into(),
+            agent: "Claude Code".into(),
+            stage: None,
+            background: None,
+        };
+        // Its screen does not tell yet what it does; it is open all the same.
+        app.agents_seen(vec![sample], std::time::Instant::now());
+        app.refresh_share();
+        assert_eq!(warns(&app), 0);
+        assert!(!act(&mut app, Action::ShareNow).is_empty());
     }
 
     #[test]

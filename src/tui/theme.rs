@@ -145,6 +145,11 @@ impl Colours {
 /// The choice that looks at the terminal: no theme of its own. Used until another is chosen.
 pub const AUTO: &str = "auto";
 
+/// All that can be chosen, by id.
+pub fn choices() -> impl Iterator<Item = &'static str> {
+    std::iter::once(AUTO).chain(THEMES.iter().map(|t| t.id))
+}
+
 /// The theme that goes with a terminal drawn on `background`; the terminal's own colours
 /// while that is not known.
 pub fn automatic(background: Option<[u8; 3]>) -> Theme {

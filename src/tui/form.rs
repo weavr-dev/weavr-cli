@@ -167,6 +167,14 @@ impl Form {
         Outcome::Stay
     }
 
+    /// Whether a click in column `col` of a row is for the list of all its values.
+    fn lists_at(&self, index: usize, value: u16, col: u16) -> bool {
+        let row = &self.rows[index];
+        let arrows = [value, value + 2 + width(&row.value)];
+        let arrow = arrows.iter().any(|x| (*x..x + 2).contains(&col));
+        row.list.is_some() && !self.careful && !arrow
+    }
+
     pub fn wheel(&mut self, up: bool) {
         self.step(!up);
     }
@@ -188,6 +196,8 @@ impl Form {
                 Outcome::Stay
             }
             Does::Turn(..) if self.careful && col < places.value => Outcome::Stay,
+            // Between the arrows is the value, which opens the list there is of them.
+            Does::Turn(..) if self.lists_at(index, places.value, col) => self.press(),
             // On the arrow before the value.
             Does::Turn(..) if (places.value..places.value + 2).contains(&col) => self.turn(false),
             // Behind the last value the click goes back: a choice of two is always changed.

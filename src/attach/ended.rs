@@ -28,7 +28,7 @@ pub(super) async fn print(
                 }
             }
             AttachEvent::Output(_) => {}
-            AttachEvent::Ended { exit_code } => {
+            AttachEvent::Ended { exit_code, .. } => {
                 println!("{}", line(m, &session.alias, exit_code));
                 return Ok(());
             }

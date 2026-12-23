@@ -1,5 +1,6 @@
 //! An update leaves the running service, and its sessions, alone: this `weavr` against a service
-//! of the released build d8def75, played by a small program part that answers as that one did.
+//! of the released build d8def75, played by a small program part that answers as that one did,
+//! or of the contract before this one.
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use support::*;
 use tokio::net::windows::named_pipe::ServerOptions;
 use weavr_client::{PROTOCOL, StatePaths, read_control, send_control};
+use weavr_types::{Layout, SessionId};
 
 /// What that service said to `request`; `None` for one it could not read.
 fn answer(request: &Value) -> Option<Value> {
@@ -38,8 +40,17 @@ fn answer(request: &Value) -> Option<Value> {
     })
 }
 
-/// Plays the service in `home`; gives what it was asked.
-fn older_service(home: &TestHome) -> Arc<Mutex<Vec<String>>> {
+/// Plays the service of that build in `home`; gives what it was asked.
+fn older_service(home: &TestHome) -> Arc<Mutex<Vec<Value>>> {
+    play(home, |request| answer(request).into_iter().collect())
+}
+
+/// Plays a service in `home` that says `answers`, or nothing it could read.
+fn play(
+    home: &TestHome,
+    answers: impl Fn(&Value) -> Vec<Value> + Send + Sync + 'static,
+) -> Arc<Mutex<Vec<Value>>> {
+    let answers = Arc::new(answers);
     let paths = StatePaths::at(home.path());
     paths.ensure_root().unwrap();
     let lock = std::fs::File::create(&paths.lock).unwrap();
@@ -60,20 +71,24 @@ fn older_service(home: &TestHome) -> Arc<Mutex<Vec<String>>> {
             let another = ServerOptions::new().create(&endpoint).unwrap();
             let mut stream = std::mem::replace(&mut next, another);
             let (heard, lock) = (Arc::clone(&heard), Arc::clone(&lock));
+            let answers = Arc::clone(&answers);
             tokio::spawn(async move {
                 while let Ok(request) = read_control::<_, Value>(&mut stream).await {
-                    let kind = request["type"].as_str().unwrap_or_default().to_owned();
-                    if kind == "Shutdown" {
+                    if request["type"] == "Shutdown" {
                         let _ = send_control(&mut stream, &json!({"type": "Stopped"})).await;
                         // A free lock means that the service is gone.
                         lock.lock().unwrap().take();
                         return;
                     }
-                    heard.lock().unwrap().push(kind);
-                    let unread = || json!({"type": "Error", "code": "invalid_request"});
-                    let reply = answer(&request).unwrap_or_else(unread);
-                    if send_control(&mut stream, &reply).await.is_err() {
-                        return;
+                    let mut replies = answers(&request);
+                    heard.lock().unwrap().push(request);
+                    if replies.is_empty() {
+                        replies.push(json!({"type": "Error", "code": "invalid_request"}));
+                    }
+                    for reply in replies {
+                        if send_control(&mut stream, &reply).await.is_err() {
+                            return;
+                        }
                     }
                 }
             });
@@ -159,7 +174,8 @@ async fn a_share_is_ended_through_the_older_service() {
     let asked = older_service(&home);
     let out = run(&home, &["revoke", "@deniz", "api"]).await;
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(asked.lock().unwrap().contains(&"Revoke".to_owned()));
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().any(|r| r["type"] == "Revoke"));
 }
 
 /// Told on a terminal, where a person reads it: that the service is older, not merely another
@@ -183,4 +199,70 @@ async fn only_a_service_that_lacks_something_is_pointed_out() {
     let home = Arc::new(TestHome::new());
     assert!(run(&home, &["sessions"]).await.status.success());
     assert!(!sees_notice(&home).await.unwrap());
+}
+
+/// A service of contract 3 cannot start again by itself what ended. The interface then starts
+/// the same program in the same folder under the same name, and offers nothing it cannot do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_starts_again_on_a_service_that_has_no_request_for_it() {
+    const ID: &str = "ses_0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    let home = Arc::new(TestHome::new());
+    let folder = home.path().to_owned();
+    let asked = play(&home, move |request| {
+        let ended = json!({
+            "id": ID, "alias": "deploy", "workspace": folder, "state": "exited",
+            "started_at_ms": 0, "exit_code": 3, "program": "deploy.exe", "args": ["--now"],
+        });
+        let id = SessionId::parse(ID).unwrap();
+        match request["type"].as_str().unwrap() {
+            "Hello" => vec![json!({
+                "type": "Welcome", "daemon_version": "0.1.0+4a37f24", "lost": [], "contract": 3,
+            })],
+            "OpenWorkspace" => vec![json!({
+                "type": "Workspace", "path": folder, "layout": Layout::new(Some(id)),
+                "sessions": [ended], "revision": 1,
+            })],
+            "Attach" => vec![
+                json!({"type": "Session", "session": ended}),
+                json!({"type": "Ended", "exit_code": 3}),
+            ],
+            // One that runs elsewhere: the service is not restarted without asking.
+            "ListSessions" => vec![json!({"type": "Sessions", "sessions": [ended, {
+                "id": "ses_1", "alias": "api", "workspace": "C:\\shop-api",
+                "state": "running", "started_at_ms": 0, "exit_code": null,
+            }]})],
+            _ => answer(request).into_iter().collect(),
+        }
+    });
+    let shown = Arc::clone(&home);
+    let view = tokio::task::spawn_blocking(move || {
+        let view = screen::run_in_terminal(&shown, shown.path(), &[], &[]);
+        let see = |wanted: &str| {
+            let shown = || view.screen_text().contains(wanted);
+            let seen = wait_until(Duration::from_secs(30), shown);
+            assert!(seen, "never {wanted}:\n{}", view.screen_text());
+        };
+        see("Restart it now? [y/N]");
+        view.write_input(b"n\r").unwrap();
+        see("[Start again]");
+        assert!(!view.screen_text().contains("[Continue"));
+        // What is pressed in the moment of the end was meant for the program.
+        std::thread::sleep(Duration::from_secs(1));
+        screen::click_text(&view, "[Start again]");
+        view
+    });
+    let view = view.await.unwrap();
+    let started = || {
+        let asked = asked.lock().unwrap();
+        asked.iter().find(|r| r["type"] == "StartSession").cloned()
+    };
+    let seen = wait_until(Duration::from_secs(10), || started().is_some());
+    assert!(seen, "{}", view.screen_text());
+    let request = started().unwrap();
+    assert_eq!(request["alias"], "deploy");
+    assert_eq!(request["program"], "deploy.exe");
+    assert_eq!(request["args"], json!(["--now"]));
+    assert_eq!(request["cwd"], json!(home.path()));
+    let asked = asked.lock().unwrap();
+    assert!(!asked.iter().any(|r| r["type"] == "StartAgain"));
 }

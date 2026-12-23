@@ -94,6 +94,7 @@ async fn ask_teammate(
         alias: field("alias"),
         session_id: field("session_id"),
         text: question.to_owned(),
+        tell: false,
     };
     let mut current = match conn.call(request).await {
         Ok(Response::Json { value }) => value,

@@ -501,7 +501,7 @@ pub(crate) async fn overview(paths: &StatePaths, m: &Messages) -> Result<Overvie
 
 /// A shared session's state as in `session_state.…`. A terminal without an agent has no state
 /// to know, and says so.
-fn shown_state(session: &Value) -> &'static str {
+pub(crate) fn shown_state(session: &Value) -> &'static str {
     let state = text_field(session, "state");
     let known = ["busy", "idle", "blocked", "offline", "hidden"];
     match known.into_iter().find(|k| *k == state) {
