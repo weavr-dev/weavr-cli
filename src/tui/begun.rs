@@ -12,12 +12,21 @@ const PASTED: &[u8] = b"\x1b[200~";
 /// The arrow up: a shell puts an earlier command into the line.
 const RECALLED: [&[u8]; 2] = [b"\x1b[A", b"\x1bOA"];
 
+/// Why what is typed has no terminal to go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// The pane was closed elsewhere.
+    Closed,
+    /// The program that was asked for did not start.
+    NotStarted,
+}
+
 #[derive(Debug, Default)]
 pub struct Begun {
     /// The terminal that got letters since the last Enter in it.
     line: Option<SessionId>,
-    /// Its pane was closed elsewhere: the keys go nowhere until the person says where.
-    pub(super) gone: bool,
+    /// The keys go nowhere until the person says where, and why.
+    pub(super) gone: Option<Gone>,
     /// Letters stood where a program ended, or were typed there: the Enter behind them is theirs.
     rest: bool,
     /// Typed for a program that is about to start in the pane.
@@ -83,19 +92,29 @@ impl App {
 
     /// Whether the person is in the middle of a line, also where its program or pane is gone.
     pub(super) fn is_within_a_line(&self) -> bool {
-        self.line_is_open() || self.begun.gone || self.begun.rest
+        self.line_is_open() || self.begun.gone.is_some() || self.begun.rest
     }
 
     /// The person clicked or gave a command: what comes next is for where they are then.
     pub(super) fn line_is_left(&mut self) {
-        (self.begun.gone, self.begun.rest) = (false, false);
+        (self.begun.gone, self.begun.rest) = (None, false);
     }
 
-    /// Whether the keys go nowhere; Esc says that the person has seen it.
-    pub(super) fn goes_nowhere(&mut self, bytes: &[u8]) -> bool {
-        let gone = self.begun.gone;
-        self.begun.gone = gone && bytes != b"\x1b";
-        gone
+    /// Why the keys go nowhere, and what changes it.
+    pub(super) fn gone_text(&self) -> String {
+        let key = match self.begun.gone {
+            Some(Gone::Closed) => "tui.status.pane_closed",
+            Some(Gone::NotStarted) => "tui.status.not_started",
+            None => return String::new(),
+        };
+        self.texts.get(key)
+    }
+
+    /// `session` is shown again: what is typed is for it.
+    pub(super) fn line_is_found(&mut self, session: &SessionId) {
+        if self.begun.line.as_ref() == Some(session) {
+            self.begun.gone = None;
+        }
     }
 
     /// Letters where a program ended; `true` when this is the Enter behind them.
@@ -135,11 +154,13 @@ impl App {
         mine
     }
 
-    /// Nothing started in `pane`: the rest of what is typed for it goes nowhere either.
+    /// Nothing started in `pane`, which was opened for it and is closed again: what is typed for
+    /// it, also from now on, does not go to the terminal that was in use before.
     pub(super) fn nothing_started(&mut self, pane: PaneId) {
-        let before = self.begun.early.len();
         self.begun.early.retain(|(to, _)| *to != pane);
-        self.begun.gone |= self.begun.early.len() < before;
+        if self.terminal_in_focus().is_some() {
+            self.begun.gone = Some(Gone::NotStarted);
+        }
     }
 
     /// The layout with `pane`, where a program was to start, was refused: it gets another one.
@@ -158,7 +179,10 @@ impl App {
         let (here, pane) = (self.terminal_in_focus().cloned(), self.focused_pane());
         // Its program may have ended meanwhile.
         let open = here.is_some() && self.begun.line == here || self.begun.rest;
+        let synced = self.synced;
         self.switch(self.workspace.clone(), layout);
+        // The workspace is not being opened: what comes now is new.
+        self.synced = synced;
         let Some(here) = here else {
             // An empty pane.
             let tab = pane.and_then(|p| {
@@ -180,7 +204,8 @@ impl App {
                 self.layout.active_tab = tab;
                 self.focus(pane);
             }
-            None => self.begun.gone |= open,
+            None if open => self.begun.gone = Some(Gone::Closed),
+            None => {}
         }
     }
 }
@@ -199,7 +224,8 @@ mod tests {
     use super::super::watch::Sample;
 
     const AREA: Rect = Rect::new(0, 0, 100, 30);
-    const GONE: &str = "Esc first: your pane was closed.";
+    const GONE: &str = "Pane closed: click or Ctrl+B ←→";
+    const NOTHING: &str = "Nothing started: click or Ctrl+B ←→";
 
     fn sid(c: char) -> SessionId {
         SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
@@ -376,10 +402,7 @@ mod tests {
     #[test]
     fn the_rest_of_a_line_does_not_go_to_a_neighbour() {
         let back: [(&str, Event); 3] = [
-            ("Esc", |app| {
-                app.on_keys(b"\x1b", AREA);
-                app.on_idle(AREA);
-            }),
+            ("an arrow", |app| drop(app.on_keys(b"\x02\x1b[C", AREA))),
             ("a click", |app| {
                 let kind = MouseKind::Press(MouseButton::Left);
                 let event = MouseEvent {
@@ -432,6 +455,80 @@ mod tests {
         };
         app.start_failed(pane);
         assert_eq!(app.on_keys(b"sh 1\r", AREA), []);
+    }
+
+    /// In an editor or an agent Esc is part of the typing, and the rest comes after it.
+    #[test]
+    fn an_esc_in_the_middle_of_it_changes_nothing() {
+        let mut app = app();
+        let now = Instant::now();
+        typed(&mut app, "ihello", now);
+        let mut theirs = app.layout.clone();
+        theirs.close(app.pane_of(&sid('a')).unwrap().1);
+        follow(&mut app, theirs);
+        app.on_keys_at(b"\x1b", AREA, now + Duration::from_millis(800));
+        assert_eq!(app.on_idle(AREA), []);
+        let (got, rest) = typed(&mut app, ":wq\r", now + Duration::from_secs(1));
+        assert_eq!((got, rest), (vec![], vec![]));
+        assert!(app.status_bar(AREA).left.1.contains(GONE));
+    }
+
+    /// The keys come one by one, and nothing could be started for them.
+    #[test]
+    fn what_is_typed_after_a_refused_start_goes_nowhere() {
+        let mut app = app();
+        let now = Instant::now();
+        app.on_keys_at(b"\x02", AREA, now);
+        let effects = app.on_keys_at(b"c", AREA, now);
+        let Some(Effect::Start { pane, .. }) = effects.last() else {
+            panic!("{effects:?}")
+        };
+        app.start_failed(*pane);
+        let (got, rest) = typed(&mut app, "git push\r", now + Duration::from_millis(200));
+        assert_eq!((got, rest), (vec![], vec![]));
+        for width in [80, 100] {
+            let bar = app.status_bar(Rect::new(0, 0, width, 24)).left.1;
+            assert!(bar.contains(NOTHING), "{bar}");
+        }
+        app.on_keys(b"\x021", AREA);
+        let (got, _) = typed(&mut app, "ls", now + Duration::from_secs(5));
+        assert_eq!(got, [(sid('a'), "ls".to_owned())]);
+    }
+
+    /// With messages off the bar has the reason first, and what to do from the next key on.
+    #[test]
+    fn the_reason_of_a_refused_start_is_not_hidden() {
+        let mut app = app();
+        app.settings.no_messages = true;
+        let effects = app.on_keys(b"\x02c", AREA);
+        let Some(Effect::Start { pane, .. }) = effects.last() else {
+            panic!("{effects:?}")
+        };
+        app.start_failed(*pane);
+        app.tell("The folder is gone.".into());
+        let bar = app.status_bar(AREA).left.1;
+        assert!(bar.contains("The folder is gone."), "{bar}");
+        assert_eq!(app.on_keys(b"l", AREA), []);
+        assert!(app.status_bar(AREA).left.1.contains(NOTHING));
+    }
+
+    /// The layout was refused after the start, and the terminal got another tab.
+    #[test]
+    fn a_new_terminal_that_got_another_tab_takes_keys_at_once() {
+        let mut app = app();
+        let effects = app.on_keys(b"\x02cgit pu", AREA);
+        let Some(Effect::Start { pane, .. }) = effects.last() else {
+            panic!("{effects:?}")
+        };
+        let mut theirs = app.layout.clone();
+        theirs.close(*pane);
+        app.assign(*pane, sid('d'), "cmd".into(), 40, 20);
+        assert_eq!(app.typed_early(*pane, &sid('d')), b"git pu");
+        follow(&mut app, theirs);
+        app.bring_back(sid('d'), &mut Vec::new());
+        app.add_session(sid('d'), "cmd".into(), 40, 20);
+        let (got, _) = typed(&mut app, "sh 1\r", Instant::now());
+        assert_eq!(got, [(sid('d'), "sh 1\r".to_owned())]);
     }
 
     /// Its program ended first, and then its pane was closed; or the line came with the arrow up.

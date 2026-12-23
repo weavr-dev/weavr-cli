@@ -1098,7 +1098,11 @@
   "tui.unsent.state": "not sent",
   "tui.status.unsent_one": "1 question was not sent: Ctrl+B q",
   "tui.status.unsent": "{count} questions were not sent: Ctrl+B q",
-  "tui.status.line_gone": "Esc first: your pane was closed.",
   "tui.team.changing": "The last change is still on its way. Try again in a moment.",
-  "tui.input.answer_to": "Your answer to @{login}"
+  "tui.input.answer_to": "Your answer to @{login}",
+  "tui.status.pane_closed": "Pane closed: click or Ctrl+B ←→",
+  "tui.status.not_started": "Nothing started: click or Ctrl+B ←→",
+  "tui.status.opened": "In new tabs: {names}",
+  "tui.toast.opened": "{name} opened: click to show it",
+  "tui.toast.opened_more": "{name} and {count} more opened: click to show"
 }
