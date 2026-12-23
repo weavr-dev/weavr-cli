@@ -1,0 +1,73 @@
+[package]
+name = "weavr-cli"
+description = "Weavr command line and terminal interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "weavr_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "weavr"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vt100.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
+weavr-client.workspace = true
+weavr-types.workspace = true
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+portable-pty.workspace = true
+axum = "0.8"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
+
+[workspace]
+exclude = ["core"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/weavr-dev/weavr-cli"
+
+[workspace.dependencies]
+weavr-client = { path = "core/crates/client" }
+weavr-types = { path = "core/crates/types" }
+clap = { version = "4.6", features = ["derive", "string"] }
+crossterm = "0.29"
+crossterm_winapi = "0.9"
+portable-pty = "0.9"
+ratatui = { version = "0.30", features = ["crossterm_0_29"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = "1.55"
+vt100 = "0.18"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

@@ -1,0 +1,18 @@
+[package]
+name = "weavr-types"
+description = "Words Weavr's parts share: sessions, layouts, capabilities and agents. No input or output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

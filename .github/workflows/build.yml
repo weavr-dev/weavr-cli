@@ -1,0 +1,63 @@
+# Checks the command on Windows and Linux, with the core that is published. It publishes nothing.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # No separate runtime to install. For every step, so that nothing is built twice.
+          - { system: windows-latest, python: python, flags: "-C target-feature=+crt-static" }
+          - { system: ubuntu-latest, python: python3, flags: "" }
+    runs-on: ${{ matrix.system }}
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format and lints
+        run: |
+          cargo fmt --check -p weavr-cli
+          cargo clippy --all-targets --locked -- -D warnings
+
+      # The command here and the core from weavr.dev come from different commits, as they do on a
+      # computer where one of them was renewed.
+      - name: The published core
+        run: |
+          core=$(${{ matrix.python }} tools/published-core.py target/published-core)
+          echo "WEAVR_CORE=$core" >> "$GITHUB_ENV"
+
+      # A test may need something that the published core cannot do yet. Leave it out by name here,
+      # with the reason, for that one core only. None is left out today.
+      - name: Tests
+        run: cargo test --locked --no-fail-fast
+
+      - name: Release build
+        run: |
+          cargo build --release --locked
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          said=$(target/release/weavr --version | tr -d '\r')
+          echo "$said"
+          [ "$said" = "weavr $version" ]

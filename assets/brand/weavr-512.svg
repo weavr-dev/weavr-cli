@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Weavr</title>
+  <g fill="#5CF2C2">
+    <path d="M16 164H110L185 312L124 354L107 338Z"/>
+    <path d="M233 166H278L343 295L343 390L220 260Z"/>
+    <path d="M163 292L219 276 343 390H249Z"/>
+  </g>
+  <g fill="#00D8DA">
+    <path d="M107 338L205 166H278L168 390H133Z"/>
+    <path d="M288 331.87L397 122H496L343 390Z"/>
+  </g>
+</svg>
