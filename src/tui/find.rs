@@ -13,7 +13,7 @@ use super::app::{App, Notice};
 use super::field::Field;
 use super::hits::{Target, width};
 use super::keys::{KeyInput, TuiCommand};
-use super::overlay::{HINT_GAP, Key, decode, hint_key};
+use super::overlay::{Key, decode};
 
 /// Lines a pane keeps of a terminal, as many as the local service does.
 pub const HISTORY_LINES: usize = 10_000;
@@ -298,7 +298,7 @@ impl App {
             return Some(input);
         };
         let keys = match input {
-            KeyInput::Forward(bytes) => decode(&bytes),
+            KeyInput::Forward(bytes) | KeyInput::Paste(bytes) => decode(&bytes),
             KeyInput::F1(_) => {
                 self.find = None;
                 return Some(KeyInput::Command(TuiCommand::Commands));
@@ -379,7 +379,7 @@ impl App {
     }
 
     /// The right part of the status bar while the field is open: which match it is, then the
-    /// keys if they fit.
+    /// buttons if they fit.
     pub(super) fn find_hints(&self, room: u16) -> Option<Vec<(String, Option<Target>)>> {
         let find = self.find.as_ref().filter(|_| !self.prefix_armed())?;
         let mut parts = Vec::new();
@@ -392,19 +392,21 @@ impl App {
                 None => self.texts.get("tui.find.none"),
             });
         }
-        let keys = self.texts.get("tui.keys.find");
-        let all = parts.iter().map(String::as_str).chain(keys.split(HINT_GAP));
-        let all = all.collect::<Vec<_>>().join(HINT_GAP);
-        let text = match width(&all) + 1 + FIELD_LEAST <= room {
-            true => all,
-            false => parts.concat(),
-        };
-        let mut out = Vec::new();
-        for part in text.split(HINT_GAP) {
-            if !out.is_empty() {
-                out.push((HINT_GAP.to_owned(), None));
-            }
-            out.push((part.to_owned(), hint_key(part).map(Target::Press)));
+        let buttons = [
+            (self.texts.get("tui.find.older"), Key::Enter),
+            (self.texts.get("tui.find.newer"), Key::Down),
+            (self.labels.close.clone(), Key::Esc),
+        ];
+        let mut out: Vec<(String, Option<Target>)> = Vec::new();
+        out.extend(parts.into_iter().map(|part| (part, None)));
+        // With little room the way out stays to the last.
+        let long = |of: &[(String, Key)]| of.iter().map(|(text, _)| width(text) + 1).sum::<u16>();
+        let taken = out.iter().map(|(text, _)| width(text) + 1).sum::<u16>() + FIELD_LEAST;
+        let fits = |from: &usize| taken + long(&buttons[*from..]) <= room;
+        let from = [0, 2].into_iter().find(fits).unwrap_or(buttons.len());
+        for (text, key) in buttons.into_iter().skip(from) {
+            out.push((" ".to_owned(), None));
+            out.push((text, Some(Target::Press(key))));
         }
         out.push((" ".to_owned(), None));
         Some(out)

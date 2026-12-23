@@ -127,7 +127,10 @@ fn enter_goes_to_older_matches_and_down_back_to_newer_ones() {
     };
     let (status, this) = bar(&mut app);
     assert!(status.starts_with(" Find: error"), "{status}");
-    assert!(status.contains("1 of 10   Enter older"), "{status}");
+    assert!(
+        status.contains("1 of 10 [‹ Older] [Newer ›] [x]"),
+        "{status}"
+    );
     assert_eq!((this.as_str(), up(&app)), ("Error", 0), "the newest first");
     for n in 2..=10 {
         keys(&mut app, b"\r");
@@ -278,7 +281,8 @@ fn the_wheel_and_the_hints_work_while_it_is_open() {
     assert_eq!(up(&app), 3);
     let (buffer, _) = draw(&mut app, (100, 24));
     let status = row(&buffer, 23);
-    let col = |word: &str| u16::try_from(status.find(word).unwrap()).unwrap();
+    let col =
+        |word: &str| u16::try_from(status[..status.find(word).unwrap()].chars().count()).unwrap();
     let kind = MouseKind::Press(MouseButton::Left);
     let press = |col| MouseEvent {
         kind,
@@ -287,11 +291,16 @@ fn the_wheel_and_the_hints_work_while_it_is_open() {
         mods: 0,
     };
     let (older, end) = (
-        col("Enter"),
-        status[..status.find("Esc").unwrap()].chars().count(),
+        col("‹ Older"),
+        status[..status.rfind("[x]").unwrap()].chars().count(),
     );
     app.on_mouse(press(older), AREA);
     assert!(row(&draw(&mut app, (100, 24)).0, 23).contains("2 of 10"));
+    let (buffer, _) = draw(&mut app, (100, 24));
+    let shown = row(&buffer, 23);
+    let newer = shown[..shown.find("Newer").unwrap()].chars().count();
+    app.on_mouse(press(u16::try_from(newer).unwrap()), AREA);
+    assert!(row(&draw(&mut app, (100, 24)).0, 23).contains("1 of 10"));
     app.on_mouse(press(u16::try_from(end).unwrap()), AREA);
     assert!(app.find.is_none());
 }
@@ -390,7 +399,7 @@ fn matches_are_told_apart_without_colours_and_the_field_fits() {
                 assert_eq!(cursor.1, rows - 1, "{at}: the cursor is in the field");
                 if cols >= 80 {
                     assert!(
-                        status.contains(": error ") && status.contains("Esc"),
+                        status.contains(": error ") && status.contains("[x]"),
                         "{at}: {status}"
                     );
                 }

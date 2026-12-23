@@ -1,5 +1,5 @@
 //! The left column: every workspace with the terminals in it, each exactly once, the work agents
-//! left running under them, and the team and the settings at the bottom.
+//! left running under them, and what teammates share at the bottom.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -23,6 +23,8 @@ const WIDE: u16 = 28;
 const NARROW: u16 = 22;
 /// Narrower terminals have no column: the panes would get too little.
 pub(super) const COLUMN_FROM: u16 = 72;
+/// Columns of a name that go before the word for how its terminal stands.
+const NAME_LEAST: u16 = 8;
 /// Fewer columns than this tell nothing of a tool's name.
 const TOOL_LEAST: u16 = 4;
 
@@ -95,6 +97,7 @@ pub(super) fn unlisted(elsewhere: &[Elsewhere], listed: &[Workspace]) -> Vec<Wor
                     path: terminal.folder.clone(),
                     title: None,
                     running: 1,
+                    place: None,
                 };
                 more.push((key, workspace));
             }
@@ -182,17 +185,13 @@ fn arrange(groups: &[Group], shared: usize, room: usize) -> (Vec<Row>, Vec<Row>)
         let shown = shared.min(room / 4 - 1);
         shares.extend((0..shown).map(|i| (Target::TeamShare(i), 0)));
     }
-    let mut foot = Vec::new();
-    if room >= 6 {
-        foot.extend([(Target::Team, 0), (Target::Settings, 0)]);
-    }
     let blank = |g: &Group| vec![false; g.nodes.len()];
     let mut fold = Fold {
         work: groups.iter().map(blank).collect(),
         hidden: groups.iter().map(blank).collect(),
         gone: vec![false; groups.len()],
     };
-    let bottom = shares.len() + foot.len();
+    let bottom = shares.len();
     let fits = |fold: &Fold, bottom: usize| fold.rows(groups).len() + bottom <= room;
 
     let nodes = || {
@@ -237,21 +236,19 @@ fn arrange(groups: &[Group], shared: usize, room: usize) -> (Vec<Row>, Vec<Row>)
             fold.gone[g] = true;
         }
     }
-    while !shares.is_empty() && !fits(&fold, shares.len() + foot.len()) {
+    while !shares.is_empty() && !fits(&fold, shares.len()) {
         shares.pop();
     }
     if shares.len() == 1 {
         shares.clear();
     }
-    let bottom = shares.len() + foot.len();
+    let bottom = shares.len();
     hide(&mut fold, bottom, &|_, _| true);
     if !fits(&fold, bottom) {
         shares.clear();
-        foot.clear();
     }
     let mut rows = fold.rows(groups);
-    rows.truncate(room - shares.len() - foot.len());
-    shares.extend(foot);
+    rows.truncate(room - shares.len());
     (rows, shares)
 }
 
@@ -357,7 +354,25 @@ impl App {
         let room = usize::from(column.height.saturating_sub(2));
         let (top, bottom) = arrange(&groups, self.team_shares.len(), room);
         let from = room - bottom.len();
-        let placed = top.into_iter().enumerate().chain((from..).zip(bottom));
+        // Air before each workspace, or nowhere: rows must not stand together by chance.
+        let begins = |(i, (target, _)): (usize, &Row)| {
+            // The first one too: the name above it is Weavr's, not a workspace.
+            let apart = matches!(
+                target,
+                Target::Workspace(_) | Target::AllWorkspaces | Target::NewWorkspace
+            );
+            i == 0 || apart
+        };
+        let gaps = top.iter().enumerate().filter(|row| begins(*row)).count();
+        let airy = top.len() + gaps <= from;
+        let mut y = 0;
+        let mut placed = Vec::new();
+        for (i, row) in top.into_iter().enumerate() {
+            y += usize::from(airy && begins((i, &row)));
+            placed.push((y, row));
+            y += 1;
+        }
+        let placed = placed.into_iter().chain((from..).zip(bottom));
         placed
             .map(|(i, row)| {
                 let y = column.y + 1 + u16::try_from(i).unwrap_or(u16::MAX);
@@ -378,19 +393,50 @@ impl App {
             width: column.width.saturating_sub(1),
             ..column
         };
+        // A bar of its own, like the last row: the program's name is no workspace.
+        frame.buffer_mut().set_style(head, self.theme.bar());
         let style = self.theme.accent().add_modifier(Modifier::BOLD);
         let name = clip(&self.labels.weavr, head.width);
-        frame.render_widget(Paragraph::new(name).style(style), head);
+        frame.render_widget(Paragraph::new(Span::styled(name, style)), head);
         let terminals = self.terminals();
         let rows = self.column_rows(column, &terminals);
-        let shown = |t: &Target| match t {
-            Target::Terminal(index) => terminals.get(*index),
-            _ => None,
+        let listed = |index: usize| {
+            let mut rows = rows.iter();
+            rows.any(|(_, (target, _))| *target == Target::Terminal(index))
         };
-        let names = rows.iter().filter_map(|(_, (t, _))| shown(t));
-        let longest = names.map(|t| self.name_width(t)).max().unwrap_or(0);
-        for (rect, (target, folded)) in rows {
+        // Where the list leaves room, a line under the name parts the two without colours too.
+        let below = Rect::new(head.x, head.y + 1, head.width, 1);
+        if rows.first().is_some_and(|(first, _)| first.y > below.y) {
+            let line = "─".repeat(usize::from(below.width));
+            frame.render_widget(Paragraph::new(line).style(self.theme.border()), below);
+        }
+        // The most pressing sign of those that have no row, by workspace.
+        let hidden = |workspace: usize| {
+            let all = terminals.iter().enumerate();
+            let there = all.filter(|(i, t)| t.workspace == Some(workspace) && !listed(*i));
+            there.filter_map(|(_, t)| t.mark).max()
+        };
+        let hidden: Vec<Option<Mark>> = (0..self.workspaces().len()).map(hidden).collect();
+        let told = |target: Target| rows.iter().any(|(_, (t, _))| *t == target);
+        let open = hidden.get(self.open_workspace()).copied().flatten();
+        let more_below = told(Target::MoreTerminals);
+        let gone = (0..hidden.len()).filter(|w| !told(Target::Workspace(*w)));
+        let gone = gone.filter_map(|w| hidden[w]).max();
+        let mut rows = rows.into_iter().peekable();
+        while let Some((rect, (target, folded))) = rows.next() {
             let line = match target {
+                Target::Workspace(index) => {
+                    if self.held_workspace() == Some(index) {
+                        frame.buffer_mut().set_style(rect, self.theme.selected());
+                    }
+                    let below = rows.peek().map(|(_, (target, _))| *target);
+                    let listed = matches!(below, Some(Target::Terminal(_)));
+                    // The row below the terminals of the open one says it.
+                    let told_below = more_below && index == self.open_workspace();
+                    let mark = hidden.get(index).copied().flatten();
+                    let mark = mark.filter(|_| !told_below);
+                    self.workspace_row(index, (listed, mark), folded, rect.width)
+                }
                 Target::Terminal(index) => {
                     let Some(terminal) = terminals.get(index) else {
                         continue;
@@ -398,13 +444,26 @@ impl App {
                     if self.terminal_in_focus() == Some(&terminal.id) {
                         frame.buffer_mut().set_style(rect, self.theme.here());
                     }
-                    self.terminal_row(terminal, folded, rect.width, longest)
+                    self.terminal_row(terminal, folded, rect.width)
                 }
                 Target::Work(index, work) => {
                     let children = terminals.get(index).map(|t| &t.children[..]);
                     self.work_row(children.unwrap_or_default(), work, rect.width)
                 }
-                target => self.other_row(target, folded, rect.width),
+                target => {
+                    let mark = match target {
+                        Target::MoreTerminals => open,
+                        Target::AllWorkspaces => gone,
+                        _ => None,
+                    };
+                    let mut line = self.other_row(target, folded, rect.width);
+                    if let Some(mark) = mark {
+                        let sign = format!(" {}", mark.symbol());
+                        let style = stage_style(Some(mark), &self.theme);
+                        line.push_span(Span::styled(sign, style));
+                    }
+                    line
+                }
             };
             frame.render_widget(Paragraph::new(line), rect);
         }
@@ -414,60 +473,62 @@ impl App {
         self.shares.shared(terminal.id.as_str())
     }
 
-    fn name_width(&self, terminal: &Terminal) -> u16 {
-        width(&terminal.name) + if self.is_shared(terminal) { 2 } else { 0 }
-    }
-
-    /// `› ! api ●   Claude Code +2  1`: where the keyboard is, its stage, its name, shared or
-    /// not, the tool on a wide column, folded work, and the number of its tab.
-    fn terminal_row(
-        &self,
-        terminal: &Terminal,
-        folded: usize,
-        room: u16,
-        longest: u16,
-    ) -> Line<'static> {
+    /// `  › api ●     working`: where the keyboard is, its name, shared or not, folded work, and
+    /// how it stands in a word; its tool on a wide column while there is nothing to say.
+    fn terminal_row(&self, terminal: &Terminal, folded: usize, room: u16) -> Line<'static> {
         let here = self.terminal_in_focus() == Some(&terminal.id);
         let shared = if self.is_shared(terminal) { " ●" } else { "" };
-        let mut aside = match folded {
+        let more = match folded {
             0 => String::new(),
             n => format!(" +{n}"),
         };
-        if terminal.workspace == Some(self.open_workspace()) {
-            let tab = terminal.tab.map(|t| (t + 1).to_string());
-            aside.push_str(&format!(" {}", tab.as_deref().unwrap_or("-")));
-        }
-        let room = room.saturating_sub(4 + width(&aside));
-        // The tools stand below each other, right of the longest name that leaves them room.
-        let tool = terminal
-            .agent
-            .as_deref()
-            .filter(|_| room >= WIDE - NARROW + 8);
-        let tool = tool.filter(|_| room + 1 + 4 + width(&aside) >= WIDE);
-        let names = longest.min(room.saturating_sub(12).max(room / 2));
-        let name_room = if tool.is_some() { names } else { room };
-        let name = clip(&terminal.name, name_room.saturating_sub(width(shared)));
-        let taken = width(shared) + width(&name);
-        let gap = name_room.saturating_sub(taken);
-        let left = room.saturating_sub(name_room + 1);
-        let tool = tool.filter(|_| left >= TOOL_LEAST).map(|t| clip(t, left));
-        let tool = tool.map(|t| format!(" {t}")).unwrap_or_default();
-        let rest = room.saturating_sub(taken + gap + width(&tool));
-        let blank = |n: u16| " ".repeat(usize::from(n));
-        let sign = terminal.sign().to_string();
+        let room = room.saturating_sub(4 + width(shared) + width(&more));
+        let name = width(&terminal.name);
+        let state = terminal.mark.map(Mark::short);
+        let state = state.or(terminal.ended.then_some("tui.short.ended"));
+        let (aside, style) = match (state, &terminal.agent) {
+            (Some(key), _) => {
+                let word = self.texts.get(key);
+                // The name comes before the word, which has a sign to stand for it.
+                let word = match name.min(NAME_LEAST) + 1 + width(&word) <= room {
+                    true => word,
+                    false => terminal.sign().to_string(),
+                };
+                let style = match terminal.mark {
+                    Some(_) => stage_style(terminal.mark, &self.theme),
+                    None => self.theme.muted(),
+                };
+                (word, style)
+            }
+            (None, Some(tool)) => {
+                let left = room.saturating_sub(name + 2);
+                let wide = room + 5 + width(shared) + width(&more) >= WIDE;
+                let tool = match wide && left >= TOOL_LEAST {
+                    true => clip(tool, left),
+                    false => String::new(),
+                };
+                (tool, self.theme.muted())
+            }
+            (None, None) => (String::new(), Style::default()),
+        };
+        let taken = if aside.is_empty() {
+            0
+        } else {
+            width(&aside) + 1
+        };
+        let name = clip(&terminal.name, room.saturating_sub(taken));
+        let gap = room.saturating_sub(width(&name) + width(&aside));
         let name_style = match terminal.ended && !here {
             true => self.theme.muted(),
             false => Style::default(),
         };
         let line = Line::from(vec![
-            if here { "› " } else { "  " }.into(),
-            Span::styled(sign, stage_style(terminal.mark, &self.theme)),
-            " ".into(),
+            if here { "  › " } else { "    " }.into(),
             Span::styled(name, name_style),
             Span::styled(shared, self.theme.shared()),
-            blank(gap).into(),
-            Span::styled(tool, self.theme.muted()),
-            format!("{}{aside}", blank(rest)).into(),
+            Span::styled(more, self.theme.muted()),
+            " ".repeat(usize::from(gap)).into(),
+            Span::styled(aside, style),
         ]);
         match here {
             true => line.style(self.theme.here()),
@@ -488,8 +549,7 @@ impl App {
     fn other_row(&self, target: Target, folded: usize, room: u16) -> Line<'static> {
         let theme = &self.theme;
         match target {
-            Target::Workspace(index) => self.workspace_row(index, folded, room),
-            Target::MoreTerminals => Line::styled(format!("  … +{folded}"), theme.muted()),
+            Target::MoreTerminals => Line::styled(format!("    … +{folded}"), theme.muted()),
             Target::AllWorkspaces => {
                 let label = format!("{} (+{folded})", self.labels.all_workspaces);
                 Line::styled(clip(&label, room), theme.muted())
@@ -501,8 +561,15 @@ impl App {
                 let count = format!(" {}", self.team_shares.len());
                 let name = clip(&self.labels.team_shares, room - width(&count));
                 let gap = room.saturating_sub(width(&name) + width(&count));
-                let gap = " ".repeat(usize::from(gap));
-                Line::styled(format!("{name}{gap}{count}"), theme.muted())
+                let rule = match gap {
+                    0 | 1 => " ".repeat(usize::from(gap)),
+                    _ => format!(" {}", "─".repeat(usize::from(gap - 1))),
+                };
+                Line::from(vec![
+                    Span::styled(name, theme.muted()),
+                    Span::styled(rule, theme.border()),
+                    Span::styled(count, theme.muted()),
+                ])
             }
             Target::TeamShare(index) => {
                 let Some(share) = self.team_shares.get(index) else {
@@ -520,45 +587,40 @@ impl App {
                     Span::styled(device, theme.muted()),
                 ])
             }
-            Target::Team => Line::styled(clip(&self.team_label(), room), theme.accent()),
-            _ => Line::styled(clip(&self.labels.settings, room), theme.accent()),
+            _ => Line::default(),
         }
     }
 
-    /// `► shop-api  ● ! 4`: open or not, its name, shared, the most pressing stage in it, and
-    /// how many terminals run there.
-    fn workspace_row(&self, index: usize, folded: usize, room: u16) -> Line<'static> {
+    /// `▼ shop-api  ●`: whether its terminals are listed below it, its name, shared, and of those
+    /// that are not listed how many there are and the most pressing sign.
+    fn workspace_row(
+        &self,
+        index: usize,
+        (listed, stage): (bool, Option<Mark>),
+        folded: usize,
+        room: u16,
+    ) -> Line<'static> {
         let open = index == self.open_workspace();
-        let count = match self.workspace_running(index) {
-            0 => String::new(),
-            n => format!(" {n}"),
-        };
         let more = match folded {
             0 => String::new(),
             n => format!(" +{n}"),
         };
-        let stage = self.workspace_mark(index);
         let symbol = stage.map_or_else(String::new, |s| format!(" {}", s.symbol()));
         let shared = match self.workspace_shared(index) {
             true => " ●",
             false => "",
         };
-        let taken = [&count, &more, &symbol]
-            .map(|t| width(t))
-            .iter()
-            .sum::<u16>()
-            + width(shared);
+        let taken = width(&more) + width(&symbol) + width(shared);
         let room = room.saturating_sub(2 + taken);
         let name = clip(&self.workspace_name(index), room);
         let gap = usize::from(room.saturating_sub(width(&name)));
-        let mark = if open { '►' } else { ' ' };
+        let mark = if listed { '▼' } else { '►' };
         let line = Line::from(vec![
             format!("{mark} {name}").into(),
-            Span::styled(more, self.theme.muted()),
-            " ".repeat(gap).into(),
             Span::styled(shared, self.theme.shared()),
+            " ".repeat(gap).into(),
+            Span::styled(more, self.theme.muted()),
             Span::styled(symbol, stage_style(stage, &self.theme)),
-            count.into(),
         ]);
         match open {
             true => line.style(self.theme.accent().add_modifier(Modifier::BOLD)),
@@ -717,9 +779,7 @@ mod tests {
                         if height >= 12 {
                             let open = groups.iter().find(|g| g.open).unwrap();
                             assert!(has(&rows, Target::Workspace(open.index)), "{case}");
-                            for t in [Target::NewWorkspace, Target::Team, Target::Settings] {
-                                assert!(has(&rows, t), "no {t:?}: {case}");
-                            }
+                            assert!(has(&rows, Target::NewWorkspace), "{case}");
                             let pinned = groups.iter().flat_map(|g| &g.nodes);
                             for n in pinned.filter(|n| n.pinned) {
                                 assert!(has(&rows, Target::Terminal(n.index)), "{n:?}: {case}");
@@ -850,7 +910,7 @@ mod tests {
         let here = [("api", Some(0)), ("web", Some(1)), ("old", None)];
         assert_eq!(names, [&here[..], &[("dev", None), ("log", None)]].concat());
         // Where there is little room, those of the other workspace are only counted there.
-        let rows = app.column_rows(Rect::new(0, 0, WIDE, 11), &terminals);
+        let rows = app.column_rows(Rect::new(0, 0, WIDE, 9), &terminals);
         let there = rows.iter().filter(|(_, (t, _))| match t {
             Target::Terminal(i) => terminals[*i].workspace != Some(app.open_workspace()),
             _ => false,

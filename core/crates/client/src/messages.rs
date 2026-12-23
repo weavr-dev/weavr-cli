@@ -28,7 +28,9 @@ pub const PROTOCOL: u32 = 1;
 ///
 /// 4: [`Request::StartAgain`]; whether an agent's conversation goes on, in a [`SessionView`] and
 /// in [`Response::Ended`]; panes keep the agents that ended with the service.
-pub const CONTRACT: u32 = 4;
+///
+/// 5: [`Request::OrderWorkspaces`]; the place of a workspace in a [`WorkspaceView`].
+pub const CONTRACT: u32 = 5;
 
 /// Written by the running service to `daemon.json`; readable only by its user (K-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +131,12 @@ pub enum Request {
     RenameWorkspace {
         path: PathBuf,
         title: String,
+    },
+    /// Gives the stored workspaces their places in the list, in this order; answered by
+    /// [`Response::Saved`]. A folder that is not stored gets none, and one that is not named here
+    /// loses its place.
+    OrderWorkspaces {
+        paths: Vec<PathBuf>,
     },
     /// Takes a workspace off the list; refused while sessions run in it.
     ForgetWorkspace {
@@ -754,6 +762,9 @@ pub struct WorkspaceView {
     pub tabs: usize,
     pub sessions_running: usize,
     pub updated_at_ms: i64,
+    /// Where its owner put it. Surfaces list these first and the others after them by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<u32>,
 }
 
 /// The local service's link to the relay (`relay-1` §4, `weavr status`).

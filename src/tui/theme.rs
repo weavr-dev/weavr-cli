@@ -27,7 +27,7 @@ pub struct Theme {
     pub working: Color,
     /// `!`, the question card, consequences.
     pub warning: Color,
-    /// `●` shared, the browser row, ending a program.
+    /// `●` shared, ending a program.
     pub danger: Color,
     /// Words on `accent`, `warning` or `danger`.
     pub on_fill: Color,
@@ -37,6 +37,10 @@ const fn rgb(hex: u32) -> Color {
     let [_, r, g, b] = hex.to_be_bytes();
     Color::Rgb(r, g, b)
 }
+
+/// Behind the sign that a browser is connected, the same in every theme: as `danger` has to be
+/// read on a dark ground, it is pale there, and this is to be seen as red.
+const RECORDING: Color = rgb(0xC8_1E1E);
 
 /// Drawn with the terminal's own colours; also what is drawn while the background is unknown.
 const TERMINAL: Theme = Theme {
@@ -186,7 +190,7 @@ impl Theme {
     }
 
     /// Whether it leaves the background, and with it the colour of words, to the terminal.
-    fn plain(&self) -> bool {
+    pub(super) fn plain(&self) -> bool {
         self.base == Color::Reset
     }
 
@@ -299,9 +303,21 @@ impl Theme {
         self.fill(self.accent)
     }
 
-    /// The row that says a browser is connected.
-    pub fn danger_fill(&self) -> Style {
-        self.fill(self.danger)
+    /// A tab that is not open. Where the terminal's own colours are used its edges say it.
+    pub fn tab(&self) -> Style {
+        if self.plain() {
+            return Style::default();
+        }
+        Style::default().bg(self.select).fg(self.text)
+    }
+
+    /// The sign that a browser is connected.
+    pub fn recording(&self) -> Style {
+        if self.plain() {
+            return self.fill(self.danger);
+        }
+        let style = Style::default().bg(RECORDING).fg(rgb(0xFF_FFFF));
+        style.add_modifier(Modifier::BOLD)
     }
 
     pub fn bar(&self) -> Style {
@@ -345,6 +361,8 @@ mod tests {
                 let found = contrast(word, back);
                 assert!(found >= 4.5, "{}: {word:?} on {back:?}: {found:.2}", t.id);
             }
+            let sign = t.recording();
+            assert!(contrast(sign.fg.unwrap(), sign.bg.unwrap()) >= 4.5);
             let line = contrast(t.border, t.base);
             assert!(line >= 3.0, "{}: lines {line:.2}", t.id);
         }
@@ -376,7 +394,7 @@ mod tests {
             ("danger", t.danger()),
             ("bar", t.bar()),
             ("open tab", t.accent_fill()),
-            ("browser row", t.danger_fill()),
+            ("browser sign", t.recording()),
         ] {
             let coloured = |c: Option<Color>| c.is_some_and(|c| c != Color::Reset);
             assert!(!coloured(style.fg) && !coloured(style.bg), "{name}");

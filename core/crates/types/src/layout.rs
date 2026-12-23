@@ -313,6 +313,22 @@ impl Layout {
         }
     }
 
+    /// Moves the tab at `from` to the place `to`; the tab in front stays in front.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        let front = self.active_tab;
+        self.active_tab = match front {
+            at if at == from => to,
+            at if from < at && at <= to => at - 1,
+            at if to <= at && at < from => at + 1,
+            at => at,
+        };
+    }
+
     /// Grows `pane` by `delta_permille` of its split (negative shrinks), within 10–90 %.
     pub fn resize(&mut self, pane: PaneId, delta_permille: i16) {
         for tab in &mut self.tabs {
@@ -729,6 +745,33 @@ mod tests {
             old,
             "and an older service can read what is written without a title"
         );
+    }
+
+    #[test]
+    fn a_moved_tab_keeps_the_same_one_in_front() {
+        for front in 0..4 {
+            for from in 0..5 {
+                for to in 0..5 {
+                    let mut layout = Layout::new(None);
+                    for name in ["2", "3", "4"] {
+                        layout.new_tab(name);
+                    }
+                    layout.active_tab = front;
+                    let names = |l: &Layout| -> Vec<String> {
+                        l.tabs.iter().map(|t| t.name.clone()).collect()
+                    };
+                    let (before, shown) = (names(&layout), layout.tabs[front].name.clone());
+                    layout.move_tab(from, to);
+                    let mut wanted = before.clone();
+                    if from < 4 && to < 4 {
+                        let moved = wanted.remove(from);
+                        wanted.insert(to, moved);
+                    }
+                    assert_eq!(names(&layout), wanted, "{from} to {to}");
+                    assert_eq!(layout.tabs[layout.active_tab].name, shown);
+                }
+            }
+        }
     }
 
     #[test]

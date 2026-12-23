@@ -332,6 +332,31 @@ fn open_without_tty_prints_layout_summary() {
 }
 
 #[test]
+fn workspaces_stay_where_their_owner_put_them() {
+    let home = TestHome::new();
+    let folders = ["a", "b", "c"].map(|name| home.path().join(name));
+    runtime().block_on(async {
+        let mut conn = connect(&home).await;
+        for folder in &folders {
+            std::fs::create_dir_all(folder).unwrap();
+            open(&mut conn, folder).await;
+        }
+        let [a, b, c] = folders.clone();
+        let paths = vec![c, a];
+        let order = Request::OrderWorkspaces { paths };
+        assert_eq!(conn.call(order).await.unwrap(), Response::Saved);
+        open(&mut conn, &b).await;
+        let reply = conn.call(Request::ListWorkspaces).await.unwrap();
+        let Response::Workspaces { mut workspaces } = reply else {
+            panic!("{reply:?}")
+        };
+        workspaces.sort_by_key(|w| w.path.clone());
+        let places: Vec<_> = workspaces.iter().map(|w| w.place).collect();
+        assert_eq!(places, [Some(1), None, Some(0)]);
+    });
+}
+
+#[test]
 fn workspaces_are_named_and_forgotten_but_not_while_sessions_run_in_them() {
     let home = TestHome::new();
     let work = home.path().join("ön-yüz");

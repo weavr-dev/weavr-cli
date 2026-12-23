@@ -269,7 +269,10 @@ fn a_plain_click_on_an_address_says_once_how_to_open_it() {
     click(&mut app, (0, 1), 0);
     assert_eq!(said(&app), None, "beside it");
     assert_eq!(click(&mut app, (0, 6), 0), []);
-    assert_eq!(said(&app).as_deref(), Some("Ctrl+click opens it."));
+    assert_eq!(
+        said(&app).as_deref(),
+        Some("Open it from the ≡ menu of the pane.")
+    );
     click(&mut app, (1, 1), 0);
     click(&mut app, (0, 6), 0);
     assert_eq!(said(&app), None, "once is enough");

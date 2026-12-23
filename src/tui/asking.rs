@@ -600,20 +600,16 @@ mod tests {
     /// A refusal is no answer: it is said as what it is, and nothing looks like one to read.
     #[test]
     fn a_question_that_was_declined_does_not_look_answered() {
-        for (language, bar) in [
-            ("en", "@deniz said no: Ctrl+B q"),
-            ("tr", "@deniz hayır dedi: Ctrl+B q"),
-        ] {
+        for (language, bar) in [("en", "@deniz said no"), ("tr", "@deniz hayır dedi")] {
             let mut app = app();
             app.speak(crate::messages::Messages::for_language(language));
             app.questions_asked(&json!([told("r1", "pending_approval", false, true)]));
             let declined = told("r1", "declined", true, true);
             assert!(app.questions_asked(&json!([declined.clone()])));
             assert_eq!(app.share_row(&app.team_shares[0]), "✗ @deniz/payments");
-            let words = bar.replace(": Ctrl+B q", "");
             let all = rows(&app);
             assert!(!all.contains('✓') && all.contains('✗'), "{all}");
-            assert_eq!(all.matches(&words).count(), 1, "in one place: {all}");
+            assert_eq!(all.matches(bar).count(), 1, "in one place: {all}");
             // Its message is gone, and nobody looked: the bar goes on saying it.
             app.forget_answer_toast("r1");
             let all = rows(&app);
@@ -646,7 +642,7 @@ mod tests {
             app.forget_answer_toast(id);
         }
         let text = app.unread_text().unwrap();
-        assert_eq!(text, "2 questions got no answer: Ctrl+B q");
+        assert_eq!(text, "2 questions got no answer");
     }
 
     /// As a service lists it that keeps what is unread.
@@ -676,10 +672,7 @@ mod tests {
         assert!(app.questions_asked(&answered), "it came just now");
         assert!(!app.questions_asked(&answered), "and is told once");
         assert_eq!(app.share_row(&app.team_shares[0]), "✓ @deniz/payments");
-        assert_eq!(
-            app.unread_text().as_deref(),
-            Some("1 answer to read: Ctrl+B q")
-        );
+        assert_eq!(app.unread_text().as_deref(), Some("1 answer to read"));
 
         // Another window that opens now says so too, without a bell for old news.
         let mut later = self::app();
@@ -721,10 +714,7 @@ mod tests {
 
         let mut app = self::app();
         app.questions_asked(&json!([told("r2", "declined", true, true), one]));
-        assert_eq!(
-            app.unread_text().as_deref(),
-            Some("1 answer to read: Ctrl+B q")
-        );
+        assert_eq!(app.unread_text().as_deref(), Some("1 answer to read"));
         app.open_waiting(&mut Vec::new());
         assert_eq!(window(&app).matches('✓').count(), 1, "{}", window(&app));
     }

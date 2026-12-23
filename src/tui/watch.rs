@@ -51,6 +51,17 @@ impl Mark {
         }
     }
 
+    /// The same in one word, where there is little room.
+    pub fn short(self) -> &'static str {
+        match self {
+            Mark::Background => "tui.short.background",
+            Mark::Working | Mark::Tool | Mark::Thinking => "tui.short.working",
+            Mark::Done => "tui.short.done",
+            Mark::Failed => "tui.short.failed",
+            Mark::Waiting => "tui.short.waiting",
+        }
+    }
+
     /// Its words in the message catalog.
     pub fn key(self) -> &'static str {
         match self {

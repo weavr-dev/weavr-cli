@@ -19,11 +19,6 @@ pub struct Labels {
     pub all_workspaces: String,
     pub weavr: String,
     pub commands: String,
-    pub help: String,
-    pub quit: String,
-    /// Before the hints of the status bar, and the same in little room.
-    pub then: String,
-    pub then_short: String,
     pub menu: String,
     pub close: String,
     pub settings: String,
@@ -40,11 +35,7 @@ impl Labels {
             all_workspaces: m.get("tui.all_workspaces"),
             weavr: m.get("tui.button.weavr"),
             commands: m.get("tui.button.commands"),
-            help: m.get("tui.button.help"),
-            quit: m.get("tui.button.quit"),
             menu: m.get("tui.button.menu"),
-            then: m.get("tui.status.then"),
-            then_short: m.get("tui.status.then_short"),
             close: m.get("tui.button.close"),
             settings: m.get("tui.button.settings"),
             team_shares: m.get("tui.shares"),
@@ -67,8 +58,6 @@ pub enum Target {
     NewTab,
     /// The command list.
     Commands,
-    Help,
-    Quit,
     /// Everything a right click on the pane offers, for a left click.
     PaneMenu(PaneId),
     ClosePane(PaneId),
@@ -87,7 +76,7 @@ pub enum Target {
     Work(usize, usize),
     /// The row that says how many terminals of the open workspace are not shown.
     MoreTerminals,
-    /// A hint of an open window that stands for this key.
+    /// A button of the search that stands for this key.
     Press(Key),
     /// What the status bar says, as the command that leads there.
     Do(TuiCommand),
@@ -123,11 +112,6 @@ pub fn clip(text: &str, limit: u16) -> String {
     out
 }
 
-/// The buttons in the status bar, the last row of `area`, when nothing special goes on.
-pub fn status_button_rects(area: Rect, labels: &Labels) -> Vec<(Rect, Target)> {
-    buttons_of(super::frame::hints(area, labels, true))
-}
-
 pub(super) fn buttons_of(hints: Vec<super::frame::Hint>) -> Vec<(Rect, Target)> {
     let button = |(rect, _, target): super::frame::Hint| Some((rect, target?));
     hints.into_iter().filter_map(button).collect()
@@ -156,24 +140,31 @@ pub fn pane_buttons(rect: Rect, pane: PaneId, labels: &Labels) -> Vec<(Rect, Tar
         .collect()
 }
 
-/// Widest one tab's text gets in the tab row.
-pub(super) const TAB_WIDTH: u16 = 24;
+/// How wide a tab is, and how narrow all of them get before some are left out.
+pub(super) const TAB_WIDTH: u16 = 18;
+pub(super) const TAB_LEAST: u16 = 10;
 
-/// The tab row at `row`: tabs from the left, then the new-tab button. When they do not all fit,
-/// the active one is among those shown and an arrow stands for the rest on each side.
-pub fn tab_bar(row: Rect, tabs: &[String], active: usize, new_tab: &str) -> Vec<(Rect, Target)> {
+/// The tab row at `row`: tabs from the left, all as wide as each other and at most `widest`,
+/// then the new-tab button. When they do not all fit, the active one is among those shown and an
+/// arrow stands for the rest on each side.
+pub fn tab_bar(
+    row: Rect,
+    (tabs, active): (usize, usize),
+    widest: u16,
+    new_tab: &str,
+) -> Vec<(Rect, Target)> {
     let end = row.x + row.width;
-    let size = |i: usize| width(&tabs[i]).min(TAB_WIDTH) + 2;
     let button = width(new_tab);
-    let total: u16 = (0..tabs.len()).map(|i| size(i) + 1).sum();
-    let fits = total + button <= row.width;
+    let count = u16::try_from(tabs).unwrap_or(u16::MAX).max(1);
+    let each = (row.width.saturating_sub(button) / count).saturating_sub(1);
+    let size = each.clamp(TAB_LEAST.min(widest), widest);
+    let fits = count.saturating_mul(size + 1) + button <= row.width;
     // Room for both arrows when some tabs are left out.
     let room = row.width.saturating_sub(button + if fits { 0 } else { 4 });
     let mut first = 0;
     if !fits {
-        while first < active && (first..=active).map(|i| size(i) + 1).sum::<u16>() > room {
-            first += 1;
-        }
+        let shown = usize::from(room / (size + 1)).max(1);
+        first = (active + 1).saturating_sub(shown);
     }
     let mut out = Vec::new();
     let mut x = row.x;
@@ -189,11 +180,11 @@ pub fn tab_bar(row: Rect, tabs: &[String], active: usize, new_tab: &str) -> Vec<
     }
     let limit = x + room;
     let mut next = first;
-    while next < tabs.len() && (next == first || x + size(next) <= limit) {
-        put(&mut x, size(next), Target::Tab(next));
+    while next < tabs && (next == first || x + size <= limit) {
+        put(&mut x, size, Target::Tab(next));
         next += 1;
     }
-    if next < tabs.len() {
+    if next < tabs {
         put(&mut x, 1, Target::LaterTab);
     }
     put(&mut x, button, Target::NewTab);
@@ -219,10 +210,9 @@ mod tests {
 
     #[test]
     fn the_active_tab_stays_in_a_full_tab_row() {
-        let tabs: Vec<String> = (1..=20).map(|i| format!("{i} oturum")).collect();
         let row = Rect::new(22, 0, 60, 1);
         for active in [0, 9, 19] {
-            let hits = tab_bar(row, &tabs, active, "[+]");
+            let hits = tab_bar(row, (20, active), TAB_WIDTH, "[+]");
             assert!(hits.iter().any(|(_, t)| *t == Target::Tab(active)));
             assert_eq!(hits.last().unwrap().1, Target::NewTab);
             for pair in hits.windows(2) {
@@ -232,7 +222,7 @@ mod tests {
             assert!(last.x + last.width <= 82);
             assert_eq!(last.width, 3, "the new-tab button is whole");
         }
-        let few = tab_bar(row, &tabs[..2], 0, "[+]");
+        let few = tab_bar(row, (2, 0), TAB_WIDTH, "[+]");
         let targets: Vec<Target> = few.iter().map(|(_, t)| *t).collect();
         assert_eq!(
             targets,

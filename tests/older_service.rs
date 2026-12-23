@@ -279,3 +279,83 @@ async fn a_program_starts_again_on_a_service_that_has_no_request_for_it() {
     let asked = asked.lock().unwrap();
     assert!(!asked.iter().any(|r| r["type"] == "StartAgain"));
 }
+
+/// `session-8` D-3: a service of the contract before the order keeps running after an update.
+/// It is asked once, the list is by name again, and the person is told why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_moved_on_a_service_without_places_goes_back() {
+    const ID: &str = "ses_0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    let home = Arc::new(TestHome::new());
+    let folder = home.path().join("alt");
+    let others = ["alt", "mid", "ust"].map(|name| home.path().join(name));
+    std::fs::create_dir_all(&folder).unwrap();
+    let open = folder.clone();
+    let asked = play(&home, move |request| {
+        let running = json!({
+            "id": ID, "alias": "deploy", "workspace": open, "state": "running",
+            "started_at_ms": 0, "exit_code": null, "program": "deploy.exe", "args": [],
+        });
+        let id = SessionId::parse(ID).unwrap();
+        match request["type"].as_str().unwrap() {
+            "Hello" => vec![json!({
+                "type": "Welcome", "daemon_version": "0.1.0+4c55bf1", "lost": [], "contract": 4,
+            })],
+            "OpenWorkspace" => vec![json!({
+                "type": "Workspace", "path": open, "layout": Layout::new(Some(id)),
+                "sessions": [running], "revision": 1,
+            })],
+            "ListWorkspaces" => {
+                let all = others.iter().map(|path| {
+                    json!({"path": path, "tabs": 1, "sessions_running": 1, "updated_at_ms": 0})
+                });
+                vec![json!({"type": "Workspaces", "workspaces": all.collect::<Vec<_>>()})]
+            }
+            "ListSessions" => vec![json!({"type": "Sessions", "sessions": [running]})],
+            "Attach" => vec![json!({"type": "Session", "session": running})],
+            _ => answer(request).into_iter().collect(),
+        }
+    });
+    let shown = Arc::clone(&home);
+    let view = tokio::task::spawn_blocking(move || {
+        let view = screen::run_in_terminal(&shown, &folder, &[], &[]);
+        let row = |name: &str| {
+            let screen = view.screen_text();
+            screen::rows(&screen).iter().position(|l| l.contains(name))
+        };
+        let by_name = || {
+            let rows = [" alt", " mid", " ust"].map(row);
+            rows.iter().all(Option::is_some) && rows.is_sorted()
+        };
+        let see = |what: &str, seen: &dyn Fn() -> bool| {
+            let seen = wait_until(Duration::from_secs(30), seen);
+            assert!(seen, "{what}:\n{}", view.screen_text());
+        };
+        if wait_until(Duration::from_secs(5), || {
+            view.screen_text().contains("[y/N]")
+        }) {
+            view.write_input(b"n\r").unwrap();
+        }
+        see("by name", &by_name);
+        std::thread::sleep(Duration::from_secs(1));
+        let (from, to) = (row(" ust").unwrap() + 1, row(" alt").unwrap() + 1);
+        let send = |code: u8, x: usize, y: usize, end: char| {
+            let event = format!("\x1b[<{code};{x};{y}{end}");
+            view.write_input(event.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        };
+        send(0, 5, from, 'M');
+        // A hand is not still: the mouse goes on moving over the same name.
+        for x in 5..10 {
+            send(32, x, to, 'M');
+        }
+        send(0, 9, to, 'm');
+        see("told why", &|| view.screen_text().contains("older Weavr"));
+        see("by name again", &by_name);
+        view
+    });
+    let view = view.await.unwrap();
+    let asked = asked.lock().unwrap().clone();
+    let count = |what: &str| asked.iter().filter(|r| r["type"] == what).count();
+    assert_eq!(count("OrderWorkspaces"), 1, "{}", view.screen_text());
+    assert_eq!(count("OpenWorkspace"), 1, "moved, not opened");
+}

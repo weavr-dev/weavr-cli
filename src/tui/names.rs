@@ -137,14 +137,16 @@ mod tests {
         let mut app = app();
         seen(&mut app, &[('b', "Claude Code"), ('c', "Claude Code")]);
         let screen = text(&app);
-        assert!(screen.contains("… claude   Claude Code"), "{screen}");
-        assert!(screen.contains("… claude-2 Claude Code"), "{screen}");
-        assert_eq!(app.tab_label(1), "2 claude");
-        // What to type in a command is in the title of the pane.
-        let title = format!(" claude-2 ({}) · running a tool", numbered(3));
-        assert!(screen.contains(&title), "{screen}");
+        assert!(screen.contains("claude          working"), "{screen}");
+        assert!(screen.contains("claude-2        working"), "{screen}");
+        assert_eq!(app.tab_label(1), "claude");
+        // What to type in a command is in the title of the pane's menu.
+        app.on_keys(b"\x02m", AREA);
+        let title = format!(" claude-2 ({}) ", numbered(3));
+        assert!(text(&app).contains(&title), "{}", text(&app));
+        app.overlay = None;
         // A shell without an agent keeps its name.
-        assert_eq!(app.tab_label(0), format!("1 {}", numbered(1)));
+        assert_eq!(app.tab_label(0), numbered(1));
     }
 
     #[test]
@@ -222,7 +224,7 @@ mod tests {
         app.layout.new_tab("4");
         assert_eq!(app.tab_label(3), "4");
         app.layout.tabs[3].title = Some("web".into());
-        assert_eq!(app.tab_label(3), "4 web");
+        assert_eq!(app.tab_label(3), "web");
     }
 
     #[test]

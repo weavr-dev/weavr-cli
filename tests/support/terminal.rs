@@ -76,6 +76,11 @@ impl Terminal {
         self.screen.lock().unwrap().screen().contents()
     }
 
+    /// Whether the program wants markers around what is pasted.
+    pub fn marks_pastes(&self) -> bool {
+        self.screen.lock().unwrap().screen().bracketed_paste()
+    }
+
     /// Escape sequences that draw the screen on an empty terminal.
     pub fn snapshot(&self) -> Vec<u8> {
         let parser = self.screen.lock().unwrap();
