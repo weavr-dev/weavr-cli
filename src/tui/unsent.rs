@@ -243,12 +243,12 @@ mod tests {
             (
                 "en",
                 "Not sent, click to open: your question to @deniz/payments",
-                "1 question was not sent: Ctrl+B q",
+                "1 question was not sent",
             ),
             (
                 "tr",
                 "Gönderilemedi, açmak için tıkla: @deniz/payments için soru",
-                "1 soru gönderilemedi: Ctrl+B q",
+                "1 soru gönderilemedi",
             ),
         ] {
             let mut app = app(language);

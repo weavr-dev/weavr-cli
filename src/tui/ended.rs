@@ -15,8 +15,6 @@ use weavr_types::{Continues, PaneId, Provider, SessionId, tool_in, workspace_key
 
 use super::app::{App, Effect, collect_sessions, nonzero};
 use super::hits::{clip, contains, width};
-use super::keymap::shortcut;
-use super::keys::TuiCommand;
 use super::launch::What;
 use super::overlay::{Action, Item, wrap};
 use super::shown::Shown;
@@ -337,7 +335,7 @@ impl App {
     }
 
     /// The line under the last screen in the pane: in its lower border, or in its last row
-    /// where there is no border. With little room the keys go first, then how it ended.
+    /// where there is no border. With little room how it ended goes first.
     pub(super) fn ended_line(&self, shown: &Shown) -> Option<EndedLine> {
         let id = self.ended_in(shown.pane)?;
         let code = self.sessions.get(id)?.ended?;
@@ -374,31 +372,14 @@ impl App {
             };
             buttons.insert(0, button(key, Action::Continue(shown.pane)));
         }
-        let focused = self.focused_pane() == Some(shown.pane);
-        // `keys`: how many of the two are named, first the one nobody would guess.
-        let whole = |keys: usize| {
-            let enter = (keys > 0).then(|| self.texts.get("tui.ended.enter"));
-            let shut = (keys > 1).then(|| shortcut(TuiCommand::ClosePane).unwrap_or_default());
-            let last = buttons.len() - 1;
+        let whole = || {
             let mut parts = vec![(format!(" {how}  "), None)];
-            for (i, one) in buttons.iter().enumerate() {
-                let key = match i {
-                    0 => &enter,
-                    _ if i == last => &shut,
-                    _ => &None,
-                };
-                let gap = match keys {
-                    0 => " ",
-                    _ if i < last => "  ",
-                    _ => shut.as_ref().map_or("", |_| " "),
-                };
-                let after = key.as_ref().map(|key| format!(" {key}"));
+            for one in &buttons {
                 parts.push(one.clone());
-                parts.push((format!("{}{gap}", after.unwrap_or_default()), None));
+                parts.push((" ".to_owned(), None));
             }
             parts
         };
-        let keys = [2, 1].into_iter().filter(|_| focused).map(whole);
         let only = |count: usize| {
             let some = buttons.iter().take(count).cloned();
             let mut parts: Vec<_> = some.flat_map(|b| [b, (" ".to_owned(), None)]).collect();
@@ -411,7 +392,7 @@ impl App {
         let long = |parts: &[(String, Option<Action>)]| {
             parts.iter().map(|(text, _)| width(text)).sum::<u16>()
         };
-        let mut ways = keys.chain([whole(0)]).chain(few);
+        let mut ways = std::iter::once(whole()).chain(few);
         let fits = ways.find(|parts| long(parts) <= row.width);
         let parts = fits.unwrap_or(least);
         let mut x = row.x;
@@ -564,6 +545,7 @@ mod tests {
             path: path.into(),
             title: None,
             running: 1,
+            place: None,
         };
         app.set_workspaces(vec![workspace(HERE), workspace(THERE)]);
         app
@@ -670,9 +652,13 @@ mod tests {
         let mut app = app("en");
         app.on_ended(&sid('b'), Some(0));
         let shown = rows(&app, (80, 24));
-        assert!(shown[0].contains("2 tests –"), "{}", shown[0]);
-        assert!(shown.iter().any(|l| l.contains("– tests")), "{shown:#?}");
-        assert!(shown.iter().any(|l| l.contains("· deploy")), "{shown:#?}");
+        assert!(shown[0].contains("tests          –"), "{}", shown[0]);
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.contains("tests") && l.contains("ended")),
+            "{shown:#?}"
+        );
         // An error nobody has seen says more.
         app.on_ended(&sid('a'), Some(3));
         app.layout.active_tab = 1;
@@ -683,11 +669,8 @@ mod tests {
     #[test]
     fn a_program_that_ended_says_how_and_offers_to_start_again_or_close() {
         for (language, line) in [
-            ("en", " Ended, exit code 3  [Start again] Enter  [Close]━"),
-            (
-                "tr",
-                " Bitti, çıkış kodu 3  [Yeniden başlat] Enter  [Kapat]━",
-            ),
+            ("en", " Ended, exit code 3  [Start again] [Close] ━"),
+            ("tr", " Bitti, çıkış kodu 3  [Yeniden başlat] [Kapat] ━"),
         ] {
             let mut app = app(language);
             app.on_output(&sid('a'), b"connection refused\r\n");
@@ -697,8 +680,6 @@ mod tests {
             assert!(shown[22].contains(line), "{shown:#?}");
             assert!(shown[2].contains("connection refused"));
             assert!(!shown[1].contains('3'), "said once: {}", shown[1]);
-            let wide = rows(&app, (120, 24));
-            assert!(wide[22].contains("] Ctrl+B x ━"), "{}", wide[22]);
         }
     }
 
@@ -794,12 +775,12 @@ mod tests {
             (
                 "en",
                 Continues::Yes,
-                " Ended, exit code 0  [Continue] Enter  [Start again]  [Close] Ctrl+B x ━",
+                " Ended, exit code 0  [Continue] [Start again] [Close] ━",
             ),
             (
                 "tr",
                 Continues::Choose,
-                " Bitti, çıkış kodu 0  [Devam et…] Enter  [Yeniden başlat]  [Kapat] Ctrl+B x ━",
+                " Bitti, çıkış kodu 0  [Devam et…] [Yeniden başlat] [Kapat] ━",
             ),
         ] {
             let mut app = app(language);
@@ -888,10 +869,12 @@ mod tests {
         assert_eq!(mark_of(&app, 'b'), Some(Some(Mark::Failed)));
         let screen = rows(&app, (80, 24));
         assert!(
-            screen.iter().any(|l| l.starts_with("  ✗ tests")),
+            screen
+                .iter()
+                .any(|l| l.starts_with("    tests      failed")),
             "{screen:#?}"
         );
-        assert!(screen[0].contains("2 tests ✗"), "{}", screen[0]);
+        assert!(screen[0].contains("tests          ✗"), "{}", screen[0]);
         assert!(!screen.concat().contains("ended with an error"));
         // Looking at it is enough, and it stays seen when the workspace is opened again.
         app.layout.active_tab = 1;

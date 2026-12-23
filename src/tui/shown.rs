@@ -16,8 +16,11 @@ use super::watch::Mark;
 
 /// Under this size only the focused pane is shown, without its border.
 const TINY: (u16, u16) = (20, 6);
-/// Under this width a tab is only its number, and a title only a sign and a name.
+/// With fewer rows nothing is drawn but the sign of a connected browser.
+pub(super) const LEAST_ROWS: u16 = 3;
+/// Under this width a tab has only the beginning of its name, and a title only a sign and a name.
 pub(super) const NAMES_FROM: u16 = 40;
+/// Widest a tab's text gets there.
 /// `≡ 1✓` where there is no left column, and the gap after it. Its place is always the same,
 /// so tabs do not move when something begins to wait.
 const BURGER: u16 = 6;
@@ -53,7 +56,7 @@ impl App {
             return Vec::new();
         };
         let panes = self.panes(area);
-        if area.width < TINY.0 || area.height < TINY.1 {
+        if self.is_bare(area) {
             let only = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
             return vec![Shown {
                 pane: tab.focus,
@@ -72,6 +75,11 @@ impl App {
         let all = pane_rects(tab, model_rect(panes)).into_iter();
         all.map(|(pane, rect)| shown(pane, view_rect(rect)))
             .collect()
+    }
+
+    /// Whether there is only room for the focused pane and the last row.
+    pub(super) fn is_bare(&self, area: Rect) -> bool {
+        area.width < TINY.0 || area.height < TINY.1
     }
 
     /// When the focused pane is shown alone: its number among the tab's panes, and theirs.
@@ -153,7 +161,7 @@ impl App {
     /// The button that stands for the left column where there is none.
     pub(super) fn burger(&self, area: Rect) -> Option<Rect> {
         let panes = self.panes(area);
-        (panes.x == area.x && area.width >= TINY.0 && area.height >= TINY.1)
+        (panes.x == area.x && !self.is_bare(area))
             .then(|| Rect::new(area.x, panes.y - 1, BURGER.min(area.width), 1))
     }
 
@@ -345,11 +353,12 @@ mod tests {
             app.questions_asked(&answer(true));
             let screen = rows(&app, narrow);
             assert!(screen[0].starts_with("≡ 1✓"), "{}", screen[0]);
-            assert!(screen[23].contains("Ctrl+B q"), "{}", screen[23]);
+            let said = app.texts.get("tui.status.answer");
+            assert!(screen[23].contains(&said), "{}", screen[23]);
             app.questions_asked(&answer(false));
             let screen = rows(&app, narrow);
             assert!(screen[0].starts_with("≡   "), "{}", screen[0]);
-            assert!(!screen[23].contains("Ctrl+B q"), "{}", screen[23]);
+            assert!(!screen[23].contains(&said), "{}", screen[23]);
         }
     }
 
@@ -369,7 +378,7 @@ mod tests {
         assert_eq!(app.on_keys(b"\x02b", AREA), [Effect::SaveSettings]);
         assert!(app.settings.no_column);
         let screen = rows(&app, AREA);
-        assert!(screen[0].starts_with("≡      1 web"), "{}", screen[0]);
+        assert!(screen[0].starts_with("≡      web"), "{}", screen[0]);
         assert_eq!(app.shown_panes(AREA)[0].outer.x, 0);
         assert_eq!(app.target_at(AREA, 0, 0), Some(Target::Commands));
         // Where a program has the mouse, it is told the right place.
@@ -435,10 +444,8 @@ mod tests {
                     }
                     if cols >= NAMES_FROM && lines >= TINY.1 {
                         let all = screen.concat();
-                        assert!(
-                            all.contains("Ctrl+B g") || all.contains("1!"),
-                            "{at}: {all}"
-                        );
+                        let word = app.texts.get("tui.short.waiting");
+                        assert!(all.contains('!') || all.contains(&word), "{at}: {all}");
                     }
                     if cols < TINY.0 || lines < TINY.1 {
                         assert_eq!(shown.len(), 1, "{at}");

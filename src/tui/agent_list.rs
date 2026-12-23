@@ -162,6 +162,7 @@ mod tests {
             path: THERE.into(),
             title: None,
             running: 1,
+            place: None,
         }]);
         let mut api = sample('a', HERE, "api", "Claude Code", Stage::Idle);
         api.background = Some(vec![
@@ -207,17 +208,17 @@ mod tests {
         let app = app();
         let rows = sidebar(&app, 24);
         assert_eq!(
-            rows[1..10],
+            rows[2..11],
             [
-                "► arayüz          … 2 ",
-                "› & api             1 ",
+                "▼ arayüz              ",
+                "  › api       bg work ",
                 "    ├─ $ Derleme izle ",
                 "    ├─ » Kod oku      ",
                 "    └─ $ background … ",
-                "  … web             2 ",
-                "  sunucu          ! 1 ",
-                "  ! test              ",
-                "[+ Workspace]         ",
+                "    web       working ",
+                "                      ",
+                "▼ sunucu              ",
+                "    test      waiting ",
             ]
         );
     }
@@ -225,12 +226,12 @@ mod tests {
     #[test]
     fn a_low_window_keeps_everything_else_and_says_how_many_more() {
         let mut app = app();
-        let rows = sidebar(&app, 12);
+        let rows = sidebar(&app, 10);
         assert!(
-            rows.contains(&"› & api          +3 1 ".to_owned()),
+            rows.contains(&"  › api +3    bg work ".to_owned()),
             "{rows:#?}"
         );
-        for kept in ["arayüz", "sunucu", "[+ Workspace]", "[Settings]"] {
+        for kept in ["arayüz", "sunucu", "[+ Workspace]"] {
             assert!(
                 rows.iter().any(|r| r.contains(kept)),
                 "no {kept}: {rows:#?}"
@@ -244,10 +245,10 @@ mod tests {
         app.agents.observe(many.collect());
         let rows = sidebar(&app, 12);
         assert!(
-            rows.contains(&"  · çok-uzun-bir-t… - ".to_owned()),
+            rows.contains(&"    çok-uzun-bir-ter… ".to_owned()),
             "{rows:#?}"
         );
-        let more = rows.iter().find(|r| r.starts_with("  … +")).unwrap();
+        let more = rows.iter().find(|r| r.starts_with("    … +")).unwrap();
         let shown = rows.iter().filter(|r| r.contains("çok-uzun")).count();
         assert_eq!(more.trim(), format!("… +{}", 9 - shown), "{rows:#?}");
     }

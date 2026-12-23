@@ -9,8 +9,7 @@ use weavr_types::{PaneId, SessionId};
 
 use super::app::{App, Effect};
 use super::hits::{clip, contains, width};
-use super::keymap::shortcut;
-use super::keys::{MouseButton, TuiCommand};
+use super::keys::MouseButton;
 use super::launch::{What, Where};
 use super::overlay::{Action, title, wrap};
 
@@ -118,45 +117,30 @@ impl App {
             .enumerate()
             .map(|(i, line)| (row(u16::from(i > 0)), line))
             .collect();
-        // Its button is in the left column. Without one there is the list behind `≡`, and a key.
+        // Its button is in the left column. Without one there is the list behind `≡`.
         let narrow = self.sidebar_area(area).is_none();
         let list = "≡".to_owned();
         let project = match narrow {
-            true => (&list, shortcut(TuiCommand::NewWorkspace)),
-            false => (&self.labels.new_workspace, None),
+            true => &list,
+            false => &self.labels.new_workspace,
         };
         let ways = [
-            (
-                "tui.welcome.agent",
-                &self.labels.new_tab,
-                shortcut(TuiCommand::NewTerminal),
-                Button::New,
-            ),
+            ("tui.welcome.agent", &self.labels.new_tab, Button::New),
             (
                 "tui.welcome.commands",
                 &self.labels.commands,
-                shortcut(TuiCommand::Commands),
                 Button::Commands,
             ),
-            (
-                "tui.welcome.project",
-                project.0,
-                project.1,
-                Button::Workspace,
-            ),
+            ("tui.welcome.project", project, Button::Workspace),
         ];
         let longest = ways.iter().map(|(text, ..)| width(&self.texts.get(text)));
         let column = longest.max().unwrap_or(0) + 3;
         let mut buttons = Vec::new();
-        for (y, (text, label, key, button)) in (3..).zip(ways) {
+        for (y, (text, label, button)) in (3..).zip(ways) {
             let row = row(y);
             texts.push((row, self.texts.get(text)));
             let rect = Rect::new(row.x + column, row.y, width(label), 1);
             buttons.push((rect, label.clone(), button));
-            if let Some(key) = key {
-                let long = width(&key);
-                texts.push((Rect::new(row.right() - long, row.y, long, 1), key));
-            }
         }
         let last = row(7);
         let label = self.texts.get("tui.welcome.got_it");
@@ -274,7 +258,7 @@ impl App {
             Part::Blank => String::new(),
             Part::Heading if pane => self.texts.get("tui.empty.pane"),
             Part::Heading => self.texts.fmt("tui.empty.workspace", &place),
-            Part::Offer(index) => format!("  {}  {}", index + 1, offers[index].1),
+            Part::Offer(index) => format!("  {}", offers[index].1),
             Part::Terminals if running == 1 => self.texts.get("tui.empty.terminal"),
             Part::Terminals => {
                 let count = running.to_string();
@@ -317,12 +301,15 @@ impl App {
         room: Rect,
         pane: Option<PaneId>,
         (col, row): (u16, u16),
+        area: Rect,
         effects: &mut Vec<Effect>,
     ) {
         let rows = self.empty_rows(room, pane.is_some());
         let hit = rows.iter().find(|(r, ..)| contains(*r, col, row));
-        if let Some((_, _, Part::Offer(index))) = hit {
-            self.take_offer(*index, pane, effects);
+        match hit {
+            Some((_, _, Part::Offer(index))) => self.take_offer(*index, pane, effects),
+            Some((_, _, Part::More)) => self.open_commands(area),
+            _ => {}
         }
     }
 
@@ -449,7 +436,7 @@ mod tests {
         type Opened = fn(&App) -> bool;
         let cases: [(&str, Opened); 4] = [
             ("[Got it]", |a| a.overlay.is_none()),
-            ("[Commands]  Ctrl", |a| {
+            ("[Commands]", |a| {
                 matches!(a.overlay, Some(Overlay::Palette(_)))
             }),
             ("[+ New]", |a| {
@@ -476,8 +463,7 @@ mod tests {
         let mut app = fresh("en");
         let shown = rows(&app, (60, 20)).concat();
         assert!(!shown.contains("[+ Workspace]"), "{shown}");
-        assert!(shown.contains("Open another project       ≡"), "{shown}");
-        assert!(shown.contains("Ctrl+B N"), "{shown}");
+        assert!(shown.contains("Open another workspace     ≡"), "{shown}");
         let hidden = |app: &App| !rows(app, SMALL).concat().contains("[+ Workspace]");
         assert!(!hidden(&app));
         app.settings.no_column = true;
@@ -521,12 +507,12 @@ mod tests {
         let text = rows(&app, SMALL).join("\n");
         for line in [
             "No terminal is open in shop-api.",
-            "  1  Shell",
-            "  2  OpenCode",
-            "  3  Antigravity",
+            "  Shell",
+            "  OpenCode",
+            "  Antigravity",
             "1 terminal still runs without a tab:",
-            "  4  api",
-            "Press a number, or click one.",
+            "  api",
+            "Choose one.",
         ] {
             assert!(text.contains(line), "{line}: {text}");
         }
@@ -551,10 +537,10 @@ mod tests {
         assert_eq!(app.session_in(pane), Some(&sid('a')));
         // The mouse does the same.
         let mut app = empty("tr");
-        let effects = click(&mut app, SMALL, "2  OpenCode");
+        let effects = click(&mut app, SMALL, "  OpenCode");
         let starts = |e: &Effect| matches!(e, Effect::Start { what, .. } if *what == second);
         assert!(effects.iter().any(starts), "{effects:?}");
-        assert_eq!(click(&mut empty("tr"), SMALL, "Bir sayıya bas"), []);
+        assert_eq!(click(&mut empty("tr"), SMALL, "Birini seç."), []);
     }
 
     #[test]

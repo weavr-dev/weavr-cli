@@ -13,7 +13,7 @@ use weavr_types::{Alias, PaneId, Provider, SplitDir, below_a_shell};
 use super::app::{App, Effect};
 use super::hits::{Target, clip, contains, width};
 use super::meant::Spot;
-use super::overlay::{Action, Key, Outcome, Overlay, key_in, title};
+use super::overlay::{Action, Key, Outcome, Overlay, title};
 use super::theme::Theme;
 use crate::messages::Messages;
 
@@ -101,7 +101,6 @@ pub struct Launcher {
     heading: String,
     folder: String,
     note: String,
-    keys: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +109,6 @@ enum Part {
     Places,
     Folder,
     Note,
-    Keys,
     Blank,
 }
 
@@ -154,11 +152,9 @@ impl Launcher {
             Part::Folder,
             Part::Blank,
             Part::Note,
-            Part::Blank,
-            Part::Keys,
         ]);
         let room = usize::from(area.height.saturating_sub(2));
-        for less in [Part::Blank, Part::Note, Part::Folder, Part::Keys] {
+        for less in [Part::Blank, Part::Note, Part::Folder] {
             if parts.len() > room {
                 parts.retain(|p| *p != less);
             }
@@ -177,6 +173,10 @@ impl Launcher {
             (row, part)
         });
         (outer, rows.collect())
+    }
+
+    pub(super) fn outer(&self, area: Rect) -> Rect {
+        self.parts(area).0
     }
 
     /// Where the values stand behind their headings.
@@ -230,10 +230,6 @@ impl Launcher {
         let hit = parts.iter().find(|(r, _)| contains(*r, col, row));
         match hit {
             Some((_, Part::Choice(index))) => return self.start(*index),
-            Some((rect, Part::Keys)) => {
-                let key = key_in(&self.keys, col.saturating_sub(rect.x + 1));
-                return key.map_or(Outcome::Stay, |key| self.key(key));
-            }
             Some((rect, Part::Places)) => {
                 let words = self.place_words(*rect);
                 let hit = words.iter().find(|(r, ..)| contains(*r, col, row));
@@ -280,12 +276,9 @@ impl Launcher {
                         frame.buffer_mut().set_style(rect, theme.selected());
                     }
                     let mark = if here { '›' } else { ' ' };
-                    let number = match choice.offered {
-                        true => (index + 1).to_string(),
-                        false => "×".to_owned(),
-                    };
+                    let sign = if choice.offered { ' ' } else { '×' };
                     let aside = format!("{} ", choice.aside);
-                    let name = format!("{mark} {number}  {}", choice.name);
+                    let name = format!("{mark} {sign} {}", choice.name);
                     let name = clip(&name, rect.width.saturating_sub(width(&aside) + 1));
                     let gap = rect.width.saturating_sub(width(&name) + width(&aside));
                     let gap = " ".repeat(usize::from(gap));
@@ -323,10 +316,6 @@ impl Launcher {
                     ])
                 }
                 Part::Note => Line::raw(clip(&format!(" {}", self.note), rect.width)),
-                Part::Keys => {
-                    let keys = clip(&format!(" {}", self.keys), rect.width);
-                    Line::styled(keys, theme.muted())
-                }
             };
             frame.render_widget(Paragraph::new(line), rect);
         }
@@ -414,7 +403,6 @@ impl App {
             heading: texts.get("tui.launch.where"),
             folder: format!("{}\n{folder}", texts.get("tui.launch.folder")),
             note: texts.get("tui.launch.note"),
-            keys: texts.get("tui.keys.launch"),
         }
     }
 
@@ -607,15 +595,15 @@ mod tests {
         app.on_keys(b"\x02C", area(80, 24));
         let rows = screen(&app, (80, 24));
         let at = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap();
-        assert!(rows[at("1  Shell")].contains("› 1  Shell"));
-        assert!(rows[at("3  OpenCode")].contains("opencode"));
-        assert!(rows[at("×  Claude Code")].contains("not installed"));
-        assert!(at("3  OpenCode") < at("×  Claude Code"));
+        assert!(rows[at("Shell")].contains("›   Shell"));
+        assert!(rows[at("  OpenCode")].contains("opencode"));
+        assert!(rows[at("× Claude Code")].contains("not installed"));
+        assert!(at("  OpenCode") < at("× Claude Code"));
         for keys in ["4", "5", "9", "0"] {
             let effects = app.on_keys(keys.as_bytes(), area(80, 24));
             assert_eq!(started(&effects), [], "{keys}");
         }
-        assert_eq!(started(&click(&mut app, "×  Codex", (80, 24))), []);
+        assert_eq!(started(&click(&mut app, "× Codex", (80, 24))), []);
         assert!(app.overlay.is_some(), "it stays open");
         // Going round leaves them out.
         let effects = app.on_keys(b"\x1b[B\x1b[B\x1b[B\x1b[B\r", area(80, 24));

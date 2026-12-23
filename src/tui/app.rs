@@ -20,7 +20,7 @@ use super::find::HISTORY_LINES;
 use super::folders::{Completion, Inside};
 use super::hits::{self, Labels, Target};
 use super::keys::{KeyInput, KeyParser, MouseButton, MouseEvent, MouseKind, TuiCommand};
-use super::keysheet::{HelpAt, add_keys};
+use super::keysheet::HelpAt;
 use super::launch::{What, Where};
 use super::meant::Meant;
 use super::overlay::Page;
@@ -29,7 +29,7 @@ use super::panels::TeamState;
 use super::questions::{Decision, Questions};
 use super::shares::Shares;
 use super::sharing::ShareForm;
-use super::shown::{Alone, NAMES_FROM, Shown};
+use super::shown::{Alone, LEAST_ROWS, NAMES_FROM, Shown};
 use super::theme::{self, AUTO, Colours, Theme};
 use super::toasts::{Opens, Toasts};
 use super::tree::{Elsewhere, sidebar_width};
@@ -48,6 +48,9 @@ use weavr_client::Held;
 pub const GROW_STEP: i16 = 50;
 /// How long a lone Esc waits to be told apart from the start of a split mouse report.
 pub const ESCAPE_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
+/// How long the rest of a paste may take to come. A slow connection pauses, but whoever types into
+/// a paste that lost its end gets the keyboard back.
+const PASTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Lines one wheel step scrolls a pane's history (F-8).
 pub const WHEEL_LINES: usize = 3;
 /// Clicks on the same cell within this time count as a double or triple click (F-16);
@@ -151,6 +154,10 @@ pub enum Effect {
         path: PathBuf,
         title: String,
     },
+    /// The workspaces in the order their owner gave them.
+    OrderWorkspaces {
+        paths: Vec<PathBuf>,
+    },
     ForgetWorkspace {
         path: PathBuf,
     },
@@ -217,6 +224,8 @@ pub struct Workspace {
     pub title: Option<String>,
     /// Sessions running in its folder.
     pub running: usize,
+    /// Where its owner put it, if they did.
+    pub place: Option<u32>,
 }
 
 impl Workspace {
@@ -277,7 +286,11 @@ impl Selection {
 
 /// What a held mouse button is doing.
 #[derive(Debug, Clone)]
-enum Drag {
+pub(super) enum Drag {
+    /// The tab with this pane.
+    Tab(PaneId),
+    /// A workspace of the list, and whether it was moved: if not, it opens when let go.
+    Workspace(PathBuf, bool),
     /// A split's border, grabbed this many cells past the first pane's edge (0 or 1).
     Border(SplitHandle, u16),
     Select,
@@ -372,6 +385,8 @@ pub struct App {
     pub(super) begun: Begun,
     /// When the escape sequence waiting in the key parser started waiting.
     escape_since: Option<std::time::Instant>,
+    /// When something of the paste that is being read last came.
+    paste_since: Option<std::time::Instant>,
     /// Running sessions of this folder started elsewhere: listed, but attached (and so
     /// resized) only when brought into a pane.
     unattached: Vec<(SessionId, String)>,
@@ -632,6 +647,7 @@ impl App {
             meant: Meant::default(),
             begun: Begun::default(),
             escape_since: None,
+            paste_since: None,
             unattached: Vec::new(),
             synced: false,
             typed_at: None,
@@ -689,6 +705,7 @@ impl App {
         self.drag = None;
         self.clicks = None;
         self.overlay = None;
+        self.keep_fields(|_| false);
         let known = std::mem::take(&mut self.workspaces);
         self.set_workspaces(known);
     }
@@ -697,10 +714,12 @@ impl App {
     /// stays open, or the rest of it would be typed into a terminal; a menu is about the old tabs.
     pub(super) fn follow(&mut self, layout: Layout) {
         let page = self.page().is_some();
-        let open = self.overlay.take().filter(|open| match open {
+        let stays = |open: &Overlay| match open {
             Overlay::Input(input) => !matches!(input.purpose, Purpose::TabName(_)),
-            _ => page,
-        });
+            open => page || open.asks_to_paste(),
+        };
+        let open = self.overlay.take().filter(stays);
+        self.keep_fields(stays);
         self.stay_in(layout);
         self.overlay = open;
     }
@@ -712,6 +731,7 @@ impl App {
                 path: self.workspace.clone(),
                 title: None,
                 running: 0,
+                place: None,
             });
         }
         for workspace in &mut list {
@@ -719,8 +739,34 @@ impl App {
                 workspace.title.clone_from(&self.layout.title);
             }
         }
-        list.sort_by_cached_key(|w| (w.name().to_lowercase(), w.path.clone()));
+        list.sort_by_cached_key(|w| {
+            let place = w.place.unwrap_or(u32::MAX);
+            (place, w.name().to_lowercase(), w.path.clone())
+        });
         self.workspaces = list;
+    }
+
+    /// Puts the workspace at `from` at `to`; all of them in the order they have now.
+    pub(super) fn reorder_workspaces(&mut self, from: usize, to: usize) -> Vec<PathBuf> {
+        let moved = self.workspaces.remove(from);
+        self.workspaces.insert(to, moved);
+        for (place, workspace) in (0..).zip(&mut self.workspaces) {
+            workspace.place = Some(place);
+        }
+        self.workspaces.iter().map(|w| w.path.clone()).collect()
+    }
+
+    /// What the mouse holds is not held any more.
+    pub(super) fn let_go(&mut self) {
+        self.drag = None;
+    }
+
+    /// The workspace that is being moved.
+    pub(super) fn held_workspace(&self) -> Option<usize> {
+        let Some(Drag::Workspace(path, true)) = &self.drag else {
+            return None;
+        };
+        self.workspaces.iter().position(|w| w.path == *path)
     }
 
     pub fn workspaces(&self) -> &[Workspace] {
@@ -896,6 +942,7 @@ impl App {
         } else {
             None
         };
+        self.paste_since = self.keys.pasting().then_some(now);
         let mut effects = Vec::new();
         let mut typed = Vec::new();
         for input in inputs {
@@ -928,13 +975,21 @@ impl App {
     }
 
     /// When a waiting escape sequence must be sent on as a key (see `on_idle`). Fixed when it
-    /// starts waiting, so other activity cannot postpone a lone Esc.
+    /// starts waiting, so other activity cannot postpone a lone Esc. Also when a paste whose end
+    /// does not come is over.
     pub fn escape_due(&self) -> Option<std::time::Instant> {
-        self.escape_since.map(|since| since + ESCAPE_WAIT)
+        let paste = self.paste_since.map(|since| since + PASTE_WAIT);
+        self.escape_since.map(|since| since + ESCAPE_WAIT).or(paste)
     }
 
     /// Keyboard input (bytes and prefix commands), already split from mouse reports.
     fn on_typed(&mut self, inputs: &[KeyInput], area: Rect) -> Vec<Effect> {
+        let effects = self.on_meant_keys(inputs, area);
+        self.field_again();
+        effects
+    }
+
+    fn on_meant_keys(&mut self, inputs: &[KeyInput], area: Rect) -> Vec<Effect> {
         self.selection = None;
         self.notice = None;
         // Whatever is open: this one always works (WR-UI-10).
@@ -951,7 +1006,15 @@ impl App {
             return effects;
         }
         for input in inputs.iter().cloned() {
-            if self.overlay.is_some() {
+            if input == KeyInput::LongPaste {
+                self.notice = Some(Notice::Text(self.texts.get("tui.paste.too_long")));
+                continue;
+            }
+            if let Some(open) = &self.overlay {
+                // Only where something is typed: in a list its line breaks would choose.
+                if matches!(input, KeyInput::Paste(_)) && !matches!(open, Overlay::Input(_)) {
+                    continue;
+                }
                 // The key that opened the command list closes it.
                 if matches!(
                     (&input, &self.overlay),
@@ -960,7 +1023,7 @@ impl App {
                     self.overlay = None;
                     continue;
                 }
-                if let KeyInput::Forward(bytes) = input {
+                if let KeyInput::Forward(bytes) | KeyInput::Paste(bytes) = input {
                     let mut keys = overlay::decode(&bytes).into_iter().peekable();
                     while let Some(mut key) = keys.next() {
                         // Keys typed after the window closed are dropped, not sent on.
@@ -1041,7 +1104,11 @@ impl App {
                     };
                     self.notice = Some(Notice::Text(said));
                 }
-                KeyInput::Mouse(_) | KeyInput::Background(_) | KeyInput::F1(_) => {}
+                KeyInput::Paste(bytes) => self.on_paste(&bytes, &mut effects),
+                KeyInput::Mouse(_)
+                | KeyInput::Background(_)
+                | KeyInput::F1(_)
+                | KeyInput::LongPaste => {}
             }
         }
         effects
@@ -1112,6 +1179,27 @@ impl App {
             }
             TuiCommand::NewTab => self.start(What::Shell, Where::Tab, effects),
             TuiCommand::NewTerminal => self.open_launcher(Where::Tab, area, effects),
+            TuiCommand::MoveTabLeft => {
+                let tab = self.layout.active_tab;
+                if let Some(to) = tab.checked_sub(1) {
+                    self.move_tab(tab, to, effects);
+                }
+            }
+            TuiCommand::MoveTabRight => {
+                let tab = self.layout.active_tab;
+                self.move_tab(tab, tab + 1, effects);
+            }
+            TuiCommand::MoveWorkspaceUp | TuiCommand::MoveWorkspaceDown => {
+                let from = self.open_workspace();
+                let to = match command == TuiCommand::MoveWorkspaceUp {
+                    true => from.checked_sub(1),
+                    false => Some(from + 1),
+                };
+                if let Some(to) = to {
+                    let path = self.workspace.clone();
+                    self.move_workspace(&path, to, effects);
+                }
+            }
             TuiCommand::NextTab | TuiCommand::PreviousTab => {
                 let count = self.layout.tabs.len();
                 if count > 0 {
@@ -1211,7 +1299,6 @@ impl App {
         if let Some(id) = &session {
             items.push(self.item("tui.menu.terminate", Action::AskTerminate(id.clone())));
         }
-        add_keys(&mut items, self.focused_pane() == Some(pane));
         let named = |id| Some(self.full_name(id, self.alias_of(id)?));
         let title = self.session_in(pane).and_then(named);
         App::menu(at, title.unwrap_or_default(), items)
@@ -1260,6 +1347,7 @@ impl App {
             self.item("tui.menu.new_tab", Action::NewTab),
             self.item("tui.menu.rename_tab", Action::RenameTab(index)),
         ];
+        items.extend(self.move_tab_items(index));
         // The session the tab is worked in is the one meant.
         let focus = self.layout.tabs.get(index).map(|t| t.focus);
         let session = focus.and_then(|pane| self.session_in(pane)).cloned();
@@ -1271,7 +1359,6 @@ impl App {
             self.item("tui.menu.close_tab", Action::CloseTab(index))
                 .apart(),
         );
-        add_keys(&mut items, index == self.layout.active_tab);
         if !self.running_in_tab(index).is_empty() {
             items.push(self.item("tui.menu.terminate_tab", Action::AskTerminateTab(index)));
         }
@@ -1345,6 +1432,7 @@ impl App {
             "tui.menu.rename_workspace",
             Action::RenameWorkspace(path.clone()),
         ));
+        items.extend(self.move_workspace_items(index));
         items.push(self.share_item(None, &path));
         items.extend(self.stop_sharing(self.shares.of_workspace(&workspace_key(&path))));
         // Taking the open one off the list shows another, so there must be another.
@@ -1352,7 +1440,6 @@ impl App {
             let forget = Action::ForgetWorkspace(path);
             items.push(self.item("tui.menu.forget_workspace", forget).apart());
         }
-        add_keys(&mut items, false);
         Some(App::menu(at, self.workspace_name(index), items))
     }
 
@@ -1380,7 +1467,6 @@ impl App {
             })
             .collect();
         items.push(self.item("tui.menu.new_workspace", Action::NewWorkspace));
-        add_keys(&mut items, false);
         Overlay::Panel(Panel {
             title: self.labels.workspaces.clone(),
             items,
@@ -1410,7 +1496,7 @@ impl App {
 
     /// Says in the open text field why its value was not accepted.
     pub fn input_error(&mut self, text: String) {
-        if let Some(Overlay::Input(input)) = &mut self.overlay {
+        if let Some(input) = self.fields().next() {
             input.error = Some(text);
         }
     }
@@ -1418,8 +1504,8 @@ impl App {
     /// Lists the folders offered for a new workspace, if its field is still open.
     pub fn projects_found(&mut self, mut list: Vec<PathBuf>, home: Option<PathBuf>) {
         list.retain(|path| !self.is_open(path));
-        if let Some(Overlay::Input(input)) = &mut self.overlay {
-            input.projects_found(list, home);
+        for input in self.fields() {
+            input.projects_found(list.clone(), home.clone());
         }
     }
 
@@ -1432,16 +1518,15 @@ impl App {
     }
 
     pub fn folder_seen(&mut self, inside: Inside) {
-        if let Some(Overlay::Input(input)) = &mut self.overlay {
-            input.folder_seen(inside);
+        for input in self.fields() {
+            input.folder_seen(inside.clone());
         }
     }
 
     /// Puts what Tab made of `typed` in the folder field, unless it changed meanwhile.
     pub fn folder_completed(&mut self, typed: &str, done: Completion) {
-        if let Some(Overlay::Input(input)) = &mut self.overlay
-            && input.value() == typed
-        {
+        let mut fields = self.fields();
+        if let Some(input) = fields.find(|input| input.value() == typed) {
             input.completed(done);
         }
     }
@@ -1491,6 +1576,7 @@ impl App {
             Action::SplitStacked(pane) => on_pane(self, pane, TuiCommand::SplitStacked),
             Action::ClosePane(pane) => on_pane(self, pane, TuiCommand::ClosePane),
             Action::Paste(session) => effects.push(Effect::Paste { session }),
+            Action::PasteLines(session, text) => self.paste_lines(session, &text, effects),
             Action::Restart(pane) => {
                 self.restart(pane, Again::FromTheStart, None, effects);
             }
@@ -1512,6 +1598,10 @@ impl App {
                     let title = tab.title.clone().unwrap_or_default();
                     self.ask_text("tab", Purpose::TabName(index), &title);
                 }
+            }
+            Action::MoveTab(from, to) => self.move_tab(from, to, effects),
+            Action::MoveWorkspace(path, to) => {
+                self.move_workspace(&path, to, effects);
             }
             Action::CloseTab(index) => {
                 if index < self.layout.tabs.len() {
@@ -1814,23 +1904,15 @@ impl App {
         [b"\x1b[200~".as_slice(), text.as_bytes(), b"\x1b[201~"].concat()
     }
 
-    /// Prepares a paste into `session`: back to the live screen, then the bytes to send.
-    pub fn paste(&mut self, session: &SessionId, text: &str) -> Vec<u8> {
-        if let Some(s) = self.sessions.get_mut(session) {
-            s.parser.screen_mut().set_scrollback(0);
-        }
-        self.line_goes_on(session, text.as_bytes());
-        self.paste_bytes(session, text)
-    }
-
     /// Whether typed bytes wait to be told apart from a mouse report (see `on_idle`).
     pub fn pending_input(&self) -> bool {
         self.keys.has_pending()
     }
 
-    /// Called when no input followed a waiting escape sequence: it was a key, send it on.
+    /// Called when no input followed a waiting escape sequence: it was a key, send it on. Or when
+    /// no more of a paste came.
     pub fn on_idle(&mut self, area: Rect) -> Vec<Effect> {
-        self.escape_since = None;
+        (self.escape_since, self.paste_since) = (None, None);
         let inputs = self.keys.flush_pending();
         self.note_prefix(std::time::Instant::now(), true);
         if inputs.is_empty() {
@@ -1848,19 +1930,18 @@ impl App {
         self.keys.armed()
     }
 
-    /// The label of tab `index` as the tab row shows it, with room for its agent's sign.
-    pub(super) fn tab_text(&self, index: usize, cols: u16) -> String {
-        if cols < NAMES_FROM {
-            return (index + 1).to_string();
-        }
-        let label = self.tab_label(index);
-        match self.tab_sign(index) {
-            Some((sign, _)) => format!("{} {sign}", hits::clip(&label, hits::TAB_WIDTH - 2)),
-            None => label,
-        }
+    /// The label of tab `index` in exactly `room` columns, its agent's sign at the end.
+    pub(super) fn tab_text(&self, index: usize, room: u16) -> String {
+        let sign = self.tab_sign(index).map(|(sign, _)| format!(" {sign}"));
+        let sign = sign.unwrap_or_default();
+        let left = room.saturating_sub(hits::width(&sign));
+        let label = hits::clip(&self.tab_label(index), left);
+        let gap = " ".repeat(usize::from(left.saturating_sub(hits::width(&label))));
+        format!("{label}{gap}{sign}")
     }
 
-    /// The text of tab `index`: its number and its name, or else the session it shows (F-10).
+    /// The text of tab `index`: its name, or else the session it shows (F-10). Only a tab that has
+    /// neither is called by its number.
     pub fn tab_label(&self, index: usize) -> String {
         let Some(tab) = self.layout.tabs.get(index) else {
             return String::new();
@@ -1871,11 +1952,8 @@ impl App {
         let name = focused
             .or_else(|| shown.first().copied())
             .and_then(|id| self.name_of(id));
-        let number = index + 1;
-        match tab.title.as_deref().or(name) {
-            Some(name) => format!("{number} {name}"),
-            None => number.to_string(),
-        }
+        let name = tab.title.as_deref().or(name).map(str::to_owned);
+        name.unwrap_or_else(|| (index + 1).to_string())
     }
 
     /// Running sessions of this view that no pane shows (for example after `[x]`), by name.
@@ -2016,7 +2094,7 @@ impl App {
 
     /// Where the panes are now.
     pub fn panes(&self, area: Rect) -> Rect {
-        let panes = panes_area(self.above_marker(area), !self.lost.is_empty());
+        let panes = panes_area(area, !self.lost.is_empty());
         match self.settings.no_column {
             true => Rect::new(area.x, panes.y, area.width, panes.height),
             false => panes,
@@ -2029,7 +2107,6 @@ impl App {
         let panes = self.panes(area);
         (panes.x > area.x).then(|| Rect {
             width: sidebar_width(area.width),
-            height: self.above_marker(area).height,
             ..area
         })
     }
@@ -2050,13 +2127,14 @@ impl App {
         if self.shown_panes(area).iter().any(|s| !s.bordered()) {
             return Vec::new();
         }
-        let labels: Vec<String> = (0..self.layout.tabs.len())
-            .map(|i| self.tab_text(i, area.width))
-            .collect();
+        let widest = match area.width < NAMES_FROM {
+            true => hits::TAB_LEAST,
+            false => hits::TAB_WIDTH,
+        };
         hits::tab_bar(
             self.tab_row(area),
-            &labels,
-            self.layout.active_tab,
+            (self.layout.tabs.len(), self.layout.active_tab),
+            widest,
             &self.labels.new_tab,
         )
     }
@@ -2066,7 +2144,13 @@ impl App {
         let bar = self.status_bar(area);
         let mut targets = hits::buttons_of(bar.right);
         // On a single line the bar and the left column share a row.
-        targets.extend(bar.said.into_iter().filter(|_| area.height > 1));
+        if area.height > 1 {
+            targets.extend(bar.said);
+            targets.extend(hits::buttons_of(bar.fixed));
+        }
+        if self.is_bare(area) {
+            return targets;
+        }
         if let Some(column) = self.sidebar_area(area) {
             let width = hits::width(&self.labels.weavr).min(column.width);
             let button = Rect::new(column.x, column.y, width, 1);
@@ -2121,7 +2205,7 @@ impl App {
         shown.contains(&id)
     }
 
-    fn running(&self, id: &SessionId) -> Option<&PaneSession> {
+    pub(super) fn running(&self, id: &SessionId) -> Option<&PaneSession> {
         self.sessions.get(id).filter(|s| s.ended.is_none())
     }
 
@@ -2153,13 +2237,20 @@ impl App {
     ) -> Vec<Effect> {
         self.event_time = now;
         let mut effects = Vec::new();
-        if event.kind == MouseKind::Press(MouseButton::Left)
-            && self.click_marker(area, (event.col, event.row), &mut effects)
-        {
+        // Nothing but the sign is drawn there: no press can be meant for anything.
+        if area.height < LEAST_ROWS {
             return effects;
         }
         self.input_at(area, now);
         let press = matches!(event.kind, MouseKind::Press(_)).then_some((event.col, event.row));
+        if event.kind == MouseKind::Press(MouseButton::Left) {
+            let at = (event.col, event.row);
+            self.press_on_top(area, at);
+            if self.click_sign(area, at, &mut effects) {
+                self.input_done(area, press);
+                return effects;
+            }
+        }
         if press.is_some_and(|at| !self.press_is_meant(area, at)) {
             return effects;
         }
@@ -2167,6 +2258,7 @@ impl App {
             self.line_is_left();
         }
         let effects = self.on_meant_mouse(event, area);
+        self.field_again();
         self.input_done(area, press);
         effects
     }
@@ -2215,8 +2307,8 @@ impl App {
         }
         match event.kind {
             MouseKind::Press(button) => self.on_press(button, event, area, &mut effects),
-            MouseKind::Drag(button) => self.on_drag(button, event, &mut effects),
-            MouseKind::Release(button) => self.on_release(button, event, &mut effects),
+            MouseKind::Drag(button) => self.on_drag(button, event, area, &mut effects),
+            MouseKind::Release(button) => self.on_release(button, event, area, &mut effects),
             MouseKind::WheelUp | MouseKind::WheelDown => self.on_wheel(event, area, &mut effects),
         }
         effects
@@ -2272,7 +2364,16 @@ impl App {
             self.notice = None;
             self.drag = None;
             if let Some(target) = self.target_at(area, col, row) {
+                // A workspace opens when it is let go: until then it may be moved.
+                if let Target::Workspace(index) = target
+                    && let Some(workspace) = self.workspaces.get(index)
+                {
+                    self.drag = Some(Drag::Workspace(workspace.path.clone(), false));
+                    return;
+                }
+                let held = self.takes_hold_of(target);
                 self.on_target(target, area, effects);
+                self.drag = held;
                 return;
             }
             if self.press_on_ended(area, (col, row), effects) {
@@ -2298,7 +2399,7 @@ impl App {
         }
         let Some(Shown { pane, inner, .. }) = self.pane_at(area, col, row) else {
             if button == MouseButton::Left && self.layout.active().is_none() {
-                self.press_on_empty(self.panes(area), None, (col, row), effects);
+                self.press_on_empty(self.panes(area), None, (col, row), area, effects);
             }
             return;
         };
@@ -2308,7 +2409,7 @@ impl App {
         let Some(session) = self.session_in(pane).cloned() else {
             // An empty pane (for example after a restart) offers what to start.
             if button == MouseButton::Left {
-                self.press_on_empty(inner, Some(pane), (col, row), effects);
+                self.press_on_empty(inner, Some(pane), (col, row), area, effects);
             }
             return;
         };
@@ -2457,7 +2558,7 @@ impl App {
                 self.offer_links(area, at);
                 return;
             }
-            // Only while a window is open, and then `on_mouse_at` has it.
+            // The search's own buttons: `on_mouse_at` has them.
             Target::Press(_) => return,
             Target::Updates => {
                 self.open_updates(effects);
@@ -2475,8 +2576,6 @@ impl App {
             Target::Do(command) => (None, command),
             Target::NewTab => (None, TuiCommand::NewTerminal),
             Target::Commands => (None, TuiCommand::Commands),
-            Target::Help => (None, TuiCommand::Help),
-            Target::Quit => (None, TuiCommand::Detach),
             Target::ClosePane(pane) => pane_command(pane, TuiCommand::ClosePane),
         };
         if let Some(pane) = pane {
@@ -2485,8 +2584,23 @@ impl App {
         self.command(command, area, effects);
     }
 
-    fn on_drag(&mut self, button: MouseButton, event: MouseEvent, effects: &mut Vec<Effect>) {
+    fn on_drag(
+        &mut self,
+        button: MouseButton,
+        event: MouseEvent,
+        area: Rect,
+        effects: &mut Vec<Effect>,
+    ) {
+        let at = (event.col, event.row);
         match self.drag.clone() {
+            Some(Drag::Tab(pane)) if button == MouseButton::Left => {
+                self.drag_tab(pane, area, at, effects);
+            }
+            Some(Drag::Workspace(path, _)) if button == MouseButton::Left => {
+                if self.drag_workspace(&path, area, at, effects) {
+                    self.drag = Some(Drag::Workspace(path, true));
+                }
+            }
             Some(Drag::Border(handle, offset)) if button == MouseButton::Left => {
                 self.layout.drag_split(
                     &handle,
@@ -2505,8 +2619,23 @@ impl App {
         }
     }
 
-    fn on_release(&mut self, button: MouseButton, event: MouseEvent, effects: &mut Vec<Effect>) {
+    fn on_release(
+        &mut self,
+        button: MouseButton,
+        event: MouseEvent,
+        area: Rect,
+        effects: &mut Vec<Effect>,
+    ) {
         match self.drag.take() {
+            Some(Drag::Tab(_)) => {}
+            Some(Drag::Workspace(path, moved)) => {
+                let over = self.target_at(area, event.col, event.row);
+                if let Some(Target::Workspace(index)) = over.filter(|_| !moved)
+                    && self.workspaces.get(index).is_some_and(|w| w.path == path)
+                {
+                    self.act(Action::OpenWorkspace(path), area, effects);
+                }
+            }
             Some(Drag::Border(..)) => effects.push(Effect::SaveLayout),
             Some(Drag::Select) => {
                 if let Some(selection) = &mut self.selection {
@@ -2789,42 +2918,6 @@ mod tests {
     }
 
     #[test]
-    fn the_hints_in_the_last_row_do_what_they_say() {
-        let hint = |app: &App, key| {
-            let bar = app.status_bar(AREA).right;
-            let found = bar.iter().find(|(.., t)| *t == Some(Target::Press(key)));
-            let rect = found.unwrap_or_else(|| panic!("no {key:?}")).0;
-            (rect.x + rect.width - 1, rect.y)
-        };
-        let press_hint = |app: &mut App, key| {
-            let (x, y) = hint(app, key);
-            app.a_while_later(AREA);
-            app.on_mouse(press(x, y), AREA)
-        };
-        let renaming = || {
-            let mut app = app_with_one_session();
-            app.on_keys(b"\x02r", AREA);
-            app.on_keys(b"\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fpayments", AREA);
-            app
-        };
-        let mut app = renaming();
-        let effects = press_hint(&mut app, overlay::Key::Enter);
-        let named =
-            |e: &Effect| matches!(e, Effect::RenameSession { alias, .. } if alias == "payments");
-        assert!(effects.iter().any(named), "{effects:?}");
-        let mut app = renaming();
-        assert_eq!(press_hint(&mut app, overlay::Key::Esc), []);
-        assert!(app.overlay.is_none(), "Esc closes it");
-        // In a list, and in the help.
-        app.on_keys(b"\x02w", AREA);
-        press_hint(&mut app, overlay::Key::Esc);
-        assert!(app.overlay.is_none());
-        app.on_keys(b"\x02?", AREA);
-        press_hint(&mut app, overlay::Key::Char(' '));
-        assert!(!app.help && matches!(app.overlay, Some(Overlay::Palette(_))));
-    }
-
-    #[test]
     fn the_menu_of_an_ended_terminal_does_not_say_that_it_runs() {
         let mut app = app_with_one_session();
         let text = |app: &App| {
@@ -2887,7 +2980,7 @@ mod tests {
 
     // --- mouse (session-3) ---
 
-    use super::super::hits::{Target, pane_buttons, status_button_rects};
+    use super::super::hits::{Target, pane_buttons};
     use super::super::keys::{MouseButton, MouseEvent, MouseKind};
 
     fn ev(kind: MouseKind, col: u16, row: u16) -> MouseEvent {
@@ -3024,18 +3117,16 @@ mod tests {
     }
 
     #[test]
-    fn status_buttons_open_help_and_leave() {
-        let (mut app, _, _) = split_app();
-        let buttons = status_button_rects(AREA, &app.labels);
-        let help = buttons.iter().find(|(_, t)| *t == Target::Help).unwrap().0;
-        let quit = buttons.iter().find(|(_, t)| *t == Target::Quit).unwrap().0;
-        click(&mut app, help.x, help.y);
-        assert!(app.help);
-        click(&mut app, 50, 11);
-        assert!(app.help, "a click on it does nothing");
-        click(&mut app, 2, 11);
-        assert!(!app.help, "a click beside it closes it");
-        assert_eq!(click(&mut app, quit.x, quit.y), vec![Effect::Quit]);
+    fn the_buttons_of_the_last_row_open_the_settings_and_the_team() {
+        for (target, page) in [
+            (Target::Settings, Page::Settings),
+            (Target::Team, Page::Team),
+        ] {
+            let (mut app, _, _) = split_app();
+            assert_eq!(place(&app, target).y, AREA.bottom() - 1);
+            click_on(&mut app, target);
+            assert_eq!(app.page().map(|p| p.0), Some(page));
+        }
     }
 
     #[test]
@@ -3194,12 +3285,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_label_is_its_number_and_the_focused_session() {
+    fn a_tab_is_called_after_the_focused_session() {
         let (app, _, _) = split_app();
-        assert_eq!(app.tab_label(0), "1 api");
+        assert_eq!(app.tab_label(0), "api");
         let (mut app, left, _) = split_app();
         app.layout.tabs[0].focus = left;
-        assert_eq!(app.tab_label(0), "1 api");
+        assert_eq!(app.tab_label(0), "api");
     }
 
     #[test]
@@ -3314,7 +3405,7 @@ mod tests {
         let panel = menu(app);
         let index = panel.items.iter().position(|i| i.action == *action);
         let index = index.unwrap_or_else(|| panic!("no {action:?} in {panel:?}"));
-        let rects = panel.rects(AREA);
+        let rects = panel.rects(app.window_area(AREA));
         let (col, row) = center(rects.items[index].0);
         app.a_while_later(AREA);
         click(app, col, row)
@@ -3462,7 +3553,7 @@ mod tests {
             app.on_keys("ön yüz\r".as_bytes(), AREA),
             vec![Effect::SaveLayout, renamed('a', "ön-yüz")]
         );
-        assert_eq!(app.tab_label(0), "1 ön yüz");
+        assert_eq!(app.tab_label(0), "ön yüz");
         open(&mut app);
         assert_eq!(
             choose(&mut app, &Action::CloseTab(0)),
@@ -3492,7 +3583,7 @@ mod tests {
             rename_tab(&mut app, "ön yüz @web/1"),
             vec![Effect::SaveLayout, renamed('a', "ön-yüz-web-1")]
         );
-        assert_eq!(app.tab_label(0), "1 ön yüz @web/1");
+        assert_eq!(app.tab_label(0), "ön yüz @web/1");
         // Nothing of it can be a name: the tab has it, the terminal keeps its own.
         app.layout.tabs[0].title = None;
         assert_eq!(rename_tab(&mut app, "@ /"), vec![Effect::SaveLayout]);
@@ -3603,6 +3694,7 @@ mod tests {
                     path: PathBuf::from(p),
                     title: None,
                     running: 1,
+                    place: None,
                 })
                 .collect(),
         );
@@ -3723,7 +3815,7 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let overlay = app.overlay.as_ref().unwrap();
         terminal
-            .draw(|f| overlay.render(f, AREA, &app.theme))
+            .draw(|f| overlay.render(f, app.window_area(AREA), &app.theme))
             .unwrap();
         let cells = terminal.backend().buffer().content();
         cells

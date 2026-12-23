@@ -11,7 +11,7 @@ use weavr_types::SessionId;
 use super::app::{App, PaneSession};
 use super::hits::{self, Target, clip};
 use super::pane_widget::draw_screen;
-use super::shown::NAMES_FROM;
+use super::shown::{LEAST_ROWS, NAMES_FROM};
 use super::theme::{Colours, Theme};
 use super::watch::Mark;
 use crate::messages::Messages;
@@ -19,7 +19,8 @@ use crate::messages::Messages;
 pub fn render(app: &App, frame: &mut Frame<'_>) {
     let messages = &app.texts;
     let area = frame.area();
-    if area.height < 3 {
+    if area.height < LEAST_ROWS {
+        app.render_sign(frame, area);
         return;
     }
     let banner = !app.lost.is_empty();
@@ -57,9 +58,7 @@ pub fn render(app: &App, frame: &mut Frame<'_>) {
         overlay.render(frame, windows, &app.theme);
     }
     // Last: nothing may cover it.
-    if let Some(marker) = app.marker(area) {
-        marker.draw(frame, &app.theme);
-    }
+    app.render_sign(frame, area);
     if app.colours == Colours::None {
         // The terminal library writes a change of colour as `ESC [ ; m` then, which would also
         // take bold and reversed away; so there is none to write.
@@ -105,10 +104,7 @@ fn render_tabs(app: &App, frame: &mut Frame<'_>, area: Rect) {
     for (rect, target) in app.tab_bar(area) {
         let line = match target {
             Target::Tab(index) => {
-                let text = clip(
-                    &app.tab_text(index, area.width),
-                    rect.width.saturating_sub(2),
-                );
+                let text = app.tab_text(index, rect.width.saturating_sub(2));
                 let sign = app
                     .tab_sign(index)
                     .filter(|(sign, _)| text.ends_with(*sign));
@@ -119,15 +115,19 @@ fn render_tabs(app: &App, frame: &mut Frame<'_>, area: Rect) {
                     true => Style::default(),
                     false => stage_style(sign.and_then(|(_, mark)| mark), &app.theme),
                 };
+                let open = index == app.layout.active_tab;
+                // Without colours a closed tab has edges instead of a background.
+                let shaped = !open && (app.theme.plain() || app.colours == Colours::None);
+                let edge = if shaped { "│" } else { " " };
                 let line = Line::from(vec![
-                    Span::raw(format!(" {label}")),
+                    Span::raw(edge),
+                    Span::raw(label.to_owned()),
                     Span::styled(sign_text.to_owned(), style),
-                    Span::raw(" "),
+                    Span::raw(edge),
                 ]);
-                if index == app.layout.active_tab {
-                    line.style(app.theme.accent_fill())
-                } else {
-                    line
+                match open {
+                    true => line.style(app.theme.accent_fill()),
+                    false => line.style(app.theme.tab()),
                 }
             }
             Target::EarlierTab => Line::styled("‹", app.theme.accent()),
@@ -165,9 +165,16 @@ fn render_panes(app: &App, frame: &mut Frame<'_>, whole: Rect, messages: &Messag
         let title = match (app.session_in(pane), session) {
             (Some(id), Some(s)) => {
                 let told = app.ended_line(&shown).is_some_and(|l| l.says_how);
-                let narrow = whole.width < NAMES_FROM;
-                pane_title(app, (id, s), room, narrow, told)
+                let place = Place {
+                    room,
+                    narrow: whole.width < NAMES_FROM,
+                    single: !app.can_be_alone()
+                        && (app.sidebar_area(whole).is_some()
+                            || app.name_of(id) == Some(&app.tab_label(app.layout.active_tab))),
+                };
+                pane_title(app, (id, s), place, told)
             }
+            _ if !app.can_be_alone() => String::new(),
             _ => " — ".to_owned(),
         };
         // The focused pane is told apart by its thick border too, not by colour alone.
@@ -245,14 +252,26 @@ fn render_panes(app: &App, frame: &mut Frame<'_>, whole: Rect, messages: &Messag
     }
 }
 
-/// `api · waiting for you · Claude Code — refunds`, as much of it as fits in `room` columns;
-/// what does not is left out from the right.
+/// What a pane's title has to go by.
+struct Place {
+    room: u16,
+    narrow: bool,
+    /// The only pane of its tab, and its name stands there or in the list on the left.
+    single: bool,
+}
+
+/// `api · waiting for you · Claude Code — refunds`, as much of it as fits in the room there is;
+/// what does not is left out from the right. A pane alone in its tab says only what neither the
+/// tab nor the list on the left does.
 /// `told`: how its program ended stands below it already.
 fn pane_title(
     app: &App,
     (id, session): (&SessionId, &PaneSession),
-    room: u16,
-    narrow: bool,
+    Place {
+        room,
+        narrow,
+        single,
+    }: Place,
     told: bool,
 ) -> String {
     let messages = &app.texts;
@@ -266,6 +285,13 @@ fn pane_title(
         }
         None => None,
     };
+    if single {
+        let about = || app.descriptions.get(id).filter(|_| !narrow).cloned();
+        return match state.or_else(about) {
+            Some(text) => format!(" {} ", clip(&text, room.saturating_sub(2))),
+            None => String::new(),
+        };
+    }
     let mut title = format!(" {}", app.full_name(id, &session.alias));
     let mut rest = Vec::new();
     if narrow {
@@ -355,56 +381,6 @@ mod tests {
         out
     }
 
-    /// As the service says it of a browser that came five minutes ago.
-    fn connected(labels: &[&str]) -> crate::ipc::RemoteStatus {
-        let since_ms = crate::output::now_ms() - 5 * 60_000;
-        let connected = labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| crate::ipc::RemoteConnected {
-                browser_id: format!("rbr_{i}112131415161718191a1b1c"),
-                label: (*label).into(),
-                since_ms,
-            });
-        crate::ipc::RemoteStatus {
-            on: true,
-            connected: connected.collect(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn ac_10_the_marker_is_drawn_while_a_browser_is_connected() {
-        for (language, says, time, cut) in [
-            (
-                "en",
-                "● Browser connected",
-                "for 5 min",
-                "[ Cut off: Ctrl+B k ]",
-            ),
-            ("tr", "● Tarayıcı bağlı", "5 dakikadır", "[ Kes: Ctrl+B k ]"),
-        ] {
-            for cols in [80, 120] {
-                let mut app = one_session_app();
-                app.speak(Messages::for_language(language));
-                let row = |app: &App| {
-                    let screen = screen_of(app, (cols, 24));
-                    screen.lines().nth(22).unwrap().to_owned()
-                };
-                assert!(!row(&app).contains(says));
-                let _ = app.browsers_told(Some(connected(&["Chrome · Android"])));
-                let shown = row(&app);
-                for part in [says, "Chrome · Android", time, cut] {
-                    assert!(shown.contains(part), "{part}: {shown}");
-                }
-                assert!(shown.trim_end().ends_with(cut), "{shown}");
-                // Gone with the browser.
-                let _ = app.browsers_told(Some(connected(&[])));
-                assert!(!row(&app).contains(says));
-            }
-        }
-    }
-
     fn one_session_app() -> App {
         let mut app = App::new(
             PathBuf::from("C:/proje/ön-yüz"),
@@ -422,7 +398,7 @@ mod tests {
         layout.close(only);
         let app = App::new(PathBuf::from("C:/proje"), layout, Vec::new());
         assert!(
-            screen_text(&app).contains("1  Shell"),
+            screen_text(&app).contains("  Shell"),
             "{}",
             screen_text(&app)
         );
@@ -461,22 +437,6 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_shows_workspace_and_session_count() {
-        let mut app = one_session_app();
-        app.layout
-            .split(app.focused_pane().unwrap(), SplitDir::Stacked)
-            .unwrap();
-        let text = screen_text(&app);
-        let status = text.lines().last().unwrap();
-        assert!(
-            status.contains("ön-yüz")
-                && status.contains("1 running")
-                && status.contains("F1 [Commands]  Ctrl+B then  ? [Keys]  d [Leave]"),
-            "{status}"
-        );
-    }
-
-    #[test]
     fn status_bar_says_when_teammates_questions_wait() {
         let mut app = one_session_app();
         let asked = |id: &str| serde_json::json!({"request_id": id, "status": "delivered"});
@@ -487,13 +447,10 @@ mod tests {
         );
         let text = screen_text(&app);
         let status = text.lines().last().unwrap();
-        assert!(
-            status.contains("2 questions wait") && status.contains("Ctrl+B q"),
-            "{status}"
-        );
+        assert!(status.contains("2 questions wait"), "{status}");
         app.questions.update(&[], now);
         let text = screen_text(&app);
-        assert!(!text.lines().last().unwrap().contains("Ctrl+B q"));
+        assert!(!text.lines().last().unwrap().contains("question"));
     }
 
     #[test]
@@ -522,7 +479,7 @@ mod tests {
     // --- mouse (session-3) ---
 
     use super::super::app::Notice;
-    use super::super::hits::{pane_buttons, status_button_rects};
+    use super::super::hits::pane_buttons;
     use super::super::keys::{MouseButton, MouseEvent, MouseKind};
 
     const WHOLE: Rect = Rect {
@@ -625,11 +582,6 @@ mod tests {
         let buttons = pane_buttons(rect, pane, &app.labels);
         let drawn: Vec<String> = buttons.iter().map(|(r, _)| text_at(&buf, *r)).collect();
         assert_eq!(drawn, vec!["[≡]", "[x]"]);
-        let status: Vec<String> = status_button_rects(WHOLE, &app.labels)
-            .iter()
-            .map(|(r, _)| text_at(&buf, *r))
-            .collect();
-        assert_eq!(status, vec!["[Commands]", "[Keys]", "[Leave]"]);
     }
 
     #[test]
@@ -639,20 +591,21 @@ mod tests {
             path: "C:/proje/sunucu".into(),
             title: None,
             running: 3,
+            place: None,
         }]);
         let text = screen_text(&app);
         let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[0].contains(" 1 api ") && lines[0].contains("[+ New]"));
+        assert!(lines[0].contains(" api ") && lines[0].contains("[+ New]"));
         assert!(lines[0].starts_with("≡ Weavr "), "no box around it: {text}");
         let left = |i: usize| lines[i].chars().take(22).collect::<String>();
         let find = |name: &str| (0..24).map(left).find(|l| l.contains(name)).unwrap();
-        assert!(find("ön-yüz").contains("►") && find("ön-yüz").contains(" 1"));
-        assert!(!find("sunucu").contains("►") && find("sunucu").contains(" 3"));
+        assert!(find("ön-yüz").starts_with("▼ ön-yüz "));
+        assert!(find("sunucu").starts_with("► sunucu "));
         assert!(!find("[+ Workspace]").is_empty());
     }
 
     #[test]
-    fn an_agents_stage_is_in_its_panes_title_and_on_its_workspace() {
+    fn an_agents_stage_is_said_beside_its_terminal() {
         use crate::tui::watch::Sample;
         use weavr_types::Stage;
         let mut app = one_session_app();
@@ -665,24 +618,21 @@ mod tests {
                 ..Sample::default()
             }]);
             let text = screen_text(&app);
-            let row = text.lines().find(|l| l.contains("ön-yüz")).unwrap();
+            let row = text.lines().find(|l| l.contains("› api")).unwrap();
             let side: String = row.chars().take(22).collect();
             (text, side)
         };
         let (text, side) = at(Stage::Thinking);
-        assert!(text.contains(" api · thinking "), "{text}");
-        assert!(side.contains("… 1"), "{side}");
+        assert!(text.contains(" api            … "), "{text}");
+        assert!(side.contains("working"), "{side}");
         at(Stage::Idle);
         let (text, side) = at(Stage::Idle);
-        assert!(text.contains(" api · finished "), "{text}");
-        assert!(side.contains("✓ 1"), "{side}");
+        assert!(text.contains(" api            ✓ "), "{text}");
+        assert!(side.contains("done"), "{side}");
         // Typing into the session means its owner has seen it.
         app.on_keys(b"x", WHOLE);
         let text = screen_text(&app);
-        assert!(
-            text.contains(" api ") && !text.contains("finished"),
-            "{text}"
-        );
+        assert!(text.contains(" api ") && !text.contains("done"), "{text}");
     }
 
     #[test]
@@ -701,9 +651,9 @@ mod tests {
             "2026-12-22T14:00:00Z",
         );
         let text = screen_text(&app);
-        assert!(text.contains(" api ● "), "a mark, no words: {text}");
+        assert!(text.contains("› api ● "), "a mark, no words: {text}");
         let row = text.lines().find(|l| l.contains("ön-yüz")).unwrap();
-        assert!(row.contains("● 1"), "the workspace too: {row}");
+        assert!(row.contains("▼ ön-yüz ● "), "the workspace too: {row}");
         app.on_keys(b"\x02m", WHOLE);
         let Some(super::super::overlay::Overlay::Panel(menu)) = &app.overlay else {
             panic!("no menu")
@@ -807,10 +757,7 @@ mod tests {
         app.on_keys(b"\x02", WHOLE);
         let text = screen_text(&app);
         assert!(
-            text.lines()
-                .last()
-                .unwrap()
-                .starts_with(" Ctrl+B: now a key"),
+            text.lines().last().unwrap().contains("Waiting for a key"),
             "{text}"
         );
     }
@@ -828,7 +775,14 @@ mod tests {
         }]);
         app.descriptions.insert(sid('a'), "Ödeme iadeleri".into());
         let session = &app.sessions[&sid('a')];
-        let title = |room| pane_title(&app, (&sid('a'), session), room, false, false);
+        let title = |room| {
+            let place = Place {
+                room,
+                narrow: false,
+                single: false,
+            };
+            pane_title(&app, (&sid('a'), session), place, false)
+        };
         assert_eq!(
             title(60),
             " api · waiting for you · OpenCode — Ödeme iadeleri "
@@ -839,6 +793,15 @@ mod tests {
         for room in 0..60 {
             assert!(hits::width(&title(room)) <= room.max(1), "{room}");
         }
+        let place = Place {
+            room: 60,
+            narrow: false,
+            single: true,
+        };
+        assert_eq!(
+            pane_title(&app, (&sid('a'), session), place, false),
+            " Ödeme iadeleri "
+        );
     }
 
     #[test]
@@ -852,7 +815,7 @@ mod tests {
         let text = screen_text(&app);
         let sidebar: Vec<String> = text.lines().map(|l| l.chars().take(21).collect()).collect();
         assert_eq!(
-            sidebar[2], "  · api             -",
+            sidebar[3], "    api              ",
             "no tab shows it: {text}"
         );
     }

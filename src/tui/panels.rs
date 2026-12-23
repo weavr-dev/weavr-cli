@@ -128,7 +128,7 @@ impl App {
             }
             Page::Integrations => effects.push(Effect::FindAgents),
             Page::Settings if self.installed.is_none() => effects.push(Effect::FindAgents),
-            Page::Browsers | Page::PairBrowser => self.open_browsers(),
+            Page::Browsers | Page::PairBrowser | Page::Connected => self.open_browsers(),
             // "Automatic" shows what goes with the background, whatever is chosen now.
             Page::Colours if self.colours == Colours::Full && self.background.is_none() => {
                 effects.push(Effect::AskBackground);
@@ -155,6 +155,13 @@ impl App {
         let Some((page, selected)) = self.page() else {
             return;
         };
+        // Nobody is connected any more: there is nothing left to say or to cut off.
+        if page == Page::Connected && !self.is_watched() {
+            self.overlay = None;
+            self.field_again();
+            self.field_came_back();
+            return;
+        }
         self.keep_who();
         if let Some(form) = self.form(page) {
             let Some(Overlay::Form(old)) = &self.overlay else {
@@ -209,9 +216,10 @@ impl App {
         effects: &mut Vec<Effect>,
     ) {
         let colours = self.page().is_some_and(|(page, _)| page == Page::Colours);
+        let menu = self.page().is_some_and(|(page, _)| page == Page::Connected);
         let open = self.overlay.take();
-        // The command list and the one of colours have done their work with one choice.
-        let done = colours || matches!(open, Some(Overlay::Palette(_)));
+        // These have done their work with one choice.
+        let done = colours || menu || matches!(open, Some(Overlay::Palette(_)));
         let stays = keeps_page(&action) && !done;
         self.act(action, area, effects);
         if stays && self.overlay.is_none() {
@@ -275,6 +283,7 @@ impl App {
                     ..Panel::default()
                 };
             }
+            Page::Connected => return self.connected_panel(),
             Page::Browsers => (
                 "tui.page.browsers",
                 self.browsers_lines(),

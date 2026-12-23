@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use std::time::Duration;
 
 use serde_json::Value;
+use weavr_client::QuestionWait;
 
 use crate::commands::{
     EXIT_REFUSED, EXIT_UNEXPECTED, EXIT_UNREACHABLE, EXIT_USAGE, Failure, Outcome, account_failure,
@@ -307,7 +308,7 @@ pub async fn inbox(
                 text_field(i, "request_id"),
                 printable(&text_field(i, "from")),
                 printable(&text_field(i, "alias")),
-                m.get(&format!("inbox_state.{}", text_field(i, "status"))),
+                state_text(m, i),
                 question
             );
         }
@@ -384,6 +385,8 @@ pub async fn inbox(
             match text_field(&item, "status").as_str() {
                 "draft" | "ready" => {}
                 "delivered" if text.is_some() => {}
+                // Its agent does not have it yet.
+                "running" if text.is_some() && waits_for(&item).is_some() => {}
                 "revoked" => return Err(revoked()),
                 _ => return Err(failure(EXIT_USAGE, m.get("error.inbox_no_draft"))),
             }
@@ -436,6 +439,24 @@ pub(crate) fn why_text(m: &Messages, detail: &str) -> String {
     }
 }
 
+/// What an accepted question waits for, while its agent does not have it yet.
+fn waits_for(item: &Value) -> Option<QuestionWait> {
+    serde_json::from_value(item.get("waits_for")?.clone()).ok()?
+}
+
+/// The same in a sentence; `None` from a service that does not say.
+pub(crate) fn wait_text(m: &Messages, wait: Option<QuestionWait>) -> String {
+    let wait = wait.unwrap_or(QuestionWait::Unknown);
+    m.get(&format!("inbox.waits.{}", wait.code()))
+}
+
+fn state_text(m: &Messages, item: &Value) -> String {
+    match waits_for(item) {
+        Some(_) => m.get("inbox_state.queued"),
+        None => m.get(&format!("inbox_state.{}", text_field(item, "status"))),
+    }
+}
+
 /// The approval card (WR-UI-03): who, from where, which capability, which session, what they
 /// ask, and what leaves if approved.
 fn print_card(m: &Messages, item: &Value) {
@@ -443,10 +464,7 @@ fn print_card(m: &Messages, item: &Value) {
         ("login", printable(&text_field(item, "from"))),
         ("device", printable(&text_field(item, "from_device"))),
         ("alias", printable(&text_field(item, "alias"))),
-        (
-            "status",
-            m.get(&format!("inbox_state.{}", text_field(item, "status"))),
-        ),
+        ("status", state_text(m, item)),
     ];
     let borrowed: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
     println!("{}", m.fmt("inbox.card", &borrowed));
@@ -470,7 +488,14 @@ fn print_card(m: &Messages, item: &Value) {
                 )
             );
         }
-        "running" => println!("{}", m.get("inbox.card_running")),
+        "running" => match waits_for(item) {
+            Some(wait) => {
+                println!("{}", wait_text(m, Some(wait)));
+                let id = text_field(item, "request_id");
+                println!("{}", m.fmt("inbox.card_back_next", &[("id", &id)]));
+            }
+            None => println!("{}", m.get("inbox.card_running")),
+        },
         // What left without its owner reading it first can be read afterwards.
         "sending" | "ready" | "answered" if !text_field(item, "draft").is_empty() => {
             println!("{}", m.get("inbox.card_sent"));

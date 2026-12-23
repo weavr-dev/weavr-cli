@@ -37,7 +37,7 @@ fn tui_in_a_real_terminal_types_splits_detaches_and_reopens() {
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
     assert!(
-        wait_until(Duration::from_secs(20), || screen().contains("1 running")),
+        wait_until(Duration::from_secs(20), || listed(&screen()) == 1),
         "screen:\n{}",
         screen()
     );
@@ -55,7 +55,7 @@ fn tui_in_a_real_terminal_types_splits_detaches_and_reopens() {
 
     view.write_input(b"\x02%").unwrap();
     assert!(
-        wait_until(Duration::from_secs(20), || screen().contains("2 running")),
+        wait_until(Duration::from_secs(20), || listed(&screen()) == 2),
         "screen:\n{}",
         screen()
     );
@@ -71,7 +71,7 @@ fn tui_in_a_real_terminal_types_splits_detaches_and_reopens() {
     let again = open_in_terminal(&home, &work);
     let screen = || again.screen_text();
     assert!(
-        wait_until(Duration::from_secs(20), || screen().contains("2 running")),
+        wait_until(Duration::from_secs(20), || listed(&screen()) == 2),
         "screen:\n{}",
         screen()
     );
@@ -85,38 +85,31 @@ fn tui_in_a_real_terminal_types_splits_detaches_and_reopens() {
 
 #[test]
 fn mouse_clicks_split_open_tabs_and_leave_in_a_real_terminal() {
-    use ratatui::layout::Rect;
-    use weavr_cli::messages::Messages;
-    use weavr_cli::tui::hits::{Labels, Target, status_button_rects};
-
     let home = TestHome::new();
     let work = home.path().join("fare");
     std::fs::create_dir_all(&work).unwrap();
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
     assert!(
-        wait_until(Duration::from_secs(20), || screen().contains("1 running")),
+        wait_until(Duration::from_secs(20), || listed(&screen()) == 1),
         "screen:\n{}",
         screen()
     );
-    assert!(screen().contains("[Leave]"), "screen:\n{}", screen());
     std::thread::sleep(Duration::from_secs(1));
 
     // The terminal is 120x32. The pane is split from the menu behind its button.
-    let labels = Labels::from_messages(&Messages::for_language("en"));
-    let whole = Rect::new(0, 0, 120, 32);
     click_text(&view, "[≡]");
     click_text_when(&view, "Split side by side");
     assert!(
-        wait_until(Duration::from_secs(20), || screen().contains("2 running")),
+        wait_until(Duration::from_secs(20), || listed(&screen()) == 2),
         "the menu splits the pane:\n{}",
         screen()
     );
 
     click_text(&view, "[+ New]");
-    click_text_when(&view, "1  Shell");
+    click_text_when(&view, "›   Shell");
     assert!(
-        wait_until(Duration::from_secs(20), || screen().contains("3 running")),
+        wait_until(Duration::from_secs(20), || listed(&screen()) == 3),
         "clicking the new-tab button opens a tab:\n{}",
         screen()
     );
@@ -133,15 +126,14 @@ fn mouse_clicks_split_open_tabs_and_leave_in_a_real_terminal() {
     );
     assert!(!screen().contains("[<0;"), "screen:\n{}", screen());
 
-    let leave = status_button_rects(whole, &labels)
-        .into_iter()
-        .find(|(_, t)| *t == Target::Quit)
-        .unwrap()
-        .0;
-    view.write_input(&click_at(leave.x + 1, leave.y)).unwrap();
+    // Leaving stands in the list of everything, which a part of the word finds.
+    click_text(&view, "≡ Weavr");
+    std::thread::sleep(Duration::from_millis(600));
+    view.write_input(b"leave").unwrap();
+    click_text_when(&view, "Leave Weavr");
     assert!(
         view.wait_exit(Duration::from_secs(10)) == Some(0),
-        "clicking [Leave] leaves the interface:\n{}",
+        "clicking it leaves the interface:\n{}",
         screen()
     );
     assert_eq!(home.sessions_json().len(), 3, "the sessions keep running");
@@ -174,10 +166,10 @@ fn dragging_across_panes_copies_only_the_pane_where_it_started() {
     std::fs::create_dir_all(&work).unwrap();
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("1 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 1));
     std::thread::sleep(Duration::from_secs(1));
     view.write_input(b"\x02%").unwrap();
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("2 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 2));
     std::thread::sleep(Duration::from_secs(1));
     // The left pane begins beside the column: click inside it, then type there.
     view.write_input(&click_at(40, 15)).unwrap();
@@ -196,7 +188,7 @@ fn dragging_across_panes_copies_only_the_pane_where_it_started() {
         screen()
     );
     view.write_input(b"\x02%").unwrap(); // something different in the right pane's neighbourhood
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("3 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 3));
     std::thread::sleep(Duration::from_secs(1));
     let row = u16::try_from(row_of_output().unwrap()).unwrap();
 
@@ -241,7 +233,7 @@ fn right_click_pastes_the_clipboard_into_the_pane() {
     std::fs::create_dir_all(&work).unwrap();
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("1 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 1));
     std::thread::sleep(Duration::from_secs(1));
 
     let before = read_clipboard();
@@ -260,13 +252,57 @@ fn right_click_pastes_the_clipboard_into_the_pane() {
     let menu = wait_until(Duration::from_secs(5), || screen().contains("Paste"));
     assert!(menu, "{}", screen());
     click_text(&view, "Paste");
+    // Its line break would run it.
+    let asked = wait_until(Duration::from_secs(15), || {
+        screen().contains("Paste 1 line?")
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    view.write_input(b"\x1b[B\r").unwrap();
     let pasted = wait_until(Duration::from_secs(15), || {
         screen().matches("SAGTIK-YAPISTIR").count() >= 2
     });
     set(&before);
     view.write_input(b"\x02d").unwrap();
     let _ = view.wait_exit(Duration::from_secs(10));
-    assert!(pasted, "{}", screen());
+    assert!(asked && pasted, "{}", screen());
+}
+
+/// What the person's own terminal pastes: a shell would run each line at once.
+#[test]
+fn pasted_lines_are_asked_about_in_a_real_terminal() {
+    let home = TestHome::new();
+    let work = home.path().join("paste");
+    std::fs::create_dir_all(&work).unwrap();
+    let view = open_in_terminal(&home, &work);
+    let see = |wanted: &str| {
+        let seen = wait_until(Duration::from_secs(20), || {
+            view.screen_text().contains(wanted)
+        });
+        assert!(seen, "never {wanted}:\n{}", view.screen_text());
+    };
+    // The first line of the shell.
+    see("Microsoft Windows");
+    assert!(view.marks_pastes(), "its terminal is asked for markers");
+    std::thread::sleep(Duration::from_secs(1));
+    view.write_input(b"\x1b[200~echo one-%OS%\x1b[201~")
+        .unwrap();
+    see("echo one-%OS%");
+    assert!(!view.screen_text().contains("one-Windows_NT"));
+    view.write_input(b"\r").unwrap();
+    see("one-Windows_NT");
+
+    view.write_input("\x1b[200~echo two-%OS%\recho üç-%OS%\r\x1b[201~".as_bytes())
+        .unwrap();
+    see("Paste 2 lines?");
+    see("│ echo üç-%OS%");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!view.screen_text().contains("two-Windows_NT"));
+    view.write_input(b"\x1b[B\r").unwrap();
+    see("two-Windows_NT");
+    see("üç-Windows_NT");
+    assert!(!view.screen_text().contains("Paste 2 lines?"));
+    leave(&view);
+    assert!(!view.marks_pastes(), "and told when it is over");
 }
 
 #[test]
@@ -276,10 +312,10 @@ fn a_closed_pane_can_be_brought_back_from_the_sidebar() {
     std::fs::create_dir_all(&work).unwrap();
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("1 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 1));
     std::thread::sleep(Duration::from_secs(1));
     view.write_input(b"\x02%").unwrap();
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("2 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 2));
     std::thread::sleep(Duration::from_secs(1));
     view.write_input("echo arka-plan-oturumu\r".as_bytes())
         .unwrap();
@@ -291,14 +327,20 @@ fn a_closed_pane_can_be_brought_back_from_the_sidebar() {
     assert!(
         wait_until(Duration::from_secs(10), || !screen()
             .contains("arka-plan-oturumu")
-            && screen().contains("· cmd-2")
-            && screen().contains("2 running")),
+            && screen().contains("    cmd-2")
+            && listed(&screen()) == 2),
         "it still runs, so it still counts:\n{}",
         screen()
     );
-    click_text(&view, "· cmd-2");
+    // The one in the column: the message that it goes on says its name, too.
+    let place = rows(&screen())
+        .iter()
+        .position(|row| row.starts_with("    cmd-2 "));
+    std::thread::sleep(Duration::from_millis(600));
+    let place = u16::try_from(place.unwrap()).unwrap();
+    view.write_input(&click_at(6, place)).unwrap();
     assert!(
-        wait_until(Duration::from_secs(10), || screen().contains("2 running")
+        wait_until(Duration::from_secs(10), || listed(&screen()) == 2
             && screen().matches("arka-plan-oturumu").count() >= 2),
         "the session comes back with its screen:\n{}",
         screen()
@@ -335,8 +377,8 @@ fn sessions_started_elsewhere_in_the_folder_have_a_tab() {
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
     assert!(
-        wait_until(Duration::from_secs(20), || screen().contains("2 running")
-            && screen().contains("2 cli-oturumu")),
+        wait_until(Duration::from_secs(20), || listed(&screen()) == 3
+            && screen().contains("    cli-oturumu")),
         "{}",
         screen()
     );
@@ -348,10 +390,18 @@ fn sessions_started_elsewhere_in_the_folder_have_a_tab() {
     );
     // Each terminal has one row, those of the other folder below it.
     let left = |row: &String| row.chars().take(27).collect::<String>();
-    let column = all[..29].iter().map(left);
-    let listed: Vec<String> = column.filter(|row| row.contains('·')).collect();
-    assert_eq!(listed.len(), 3, "{}", screen());
-    assert!(listed[0].contains("baska-klasor"), "{listed:?}");
+    let there: Vec<String> = all
+        .iter()
+        .map(left)
+        .filter(|row| is_terminal(row))
+        .collect();
+    assert_eq!(there.len(), 3, "{}", screen());
+    let other = |row: &String| row.contains("baska-klasor");
+    assert_eq!(
+        there.iter().filter(|row| other(row)).count(),
+        1,
+        "{there:?}"
+    );
     leave(&view);
 }
 
@@ -361,22 +411,22 @@ fn a_line_arrives_whole_while_another_surface_opens_a_tab() {
     let home = TestHome::new();
     let work = home.path().join("iki-yuzey");
     std::fs::create_dir_all(&work).unwrap();
-    let ready = |view: &Terminal, count: &str| {
-        let seen = || view.screen_text().contains(count);
+    let ready = |view: &Terminal, text: &str| {
+        let seen = || view.screen_text().contains(text);
         let ready = wait_until(Duration::from_secs(20), seen);
-        assert!(ready, "no {count}:\n{}", view.screen_text());
+        assert!(ready, "no {text}:\n{}", view.screen_text());
     };
     let first = open_in_terminal(&home, &work);
-    ready(&first, "1 running");
+    ready(&first, "  › cmd");
     let second = open_in_terminal(&home, &work);
-    ready(&second, "1 running");
+    ready(&second, "  › cmd");
     std::thread::sleep(Duration::from_secs(1));
 
     first.write_input(b"echo yarim-").unwrap();
     ready(&first, "yarim-");
     second.write_input(b"\x02c").unwrap();
-    ready(&second, "2 running");
-    ready(&first, "2 running");
+    ready(&second, "cmd-2");
+    ready(&first, "cmd-2");
     // The layout of the other one has arrived.
     std::thread::sleep(Duration::from_secs(3));
     first.write_input(b"satir\r").unwrap();
@@ -385,6 +435,70 @@ fn a_line_arrives_whole_while_another_surface_opens_a_tab() {
     assert!(whole, "{}", first.screen_text());
     leave(&second);
     leave(&first);
+}
+
+/// With a real mouse, over the service and into the next start.
+#[test]
+fn a_dragged_tab_and_workspace_stay_where_they_were_put() {
+    let home = TestHome::new();
+    let folders = ["alt", "ust"].map(|name| home.path().join(name));
+    for folder in &folders {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let ready = |view: &Terminal, what: &str, seen: &dyn Fn(&str) -> bool| {
+        let ready = wait_until(Duration::from_secs(20), || seen(&view.screen_text()));
+        assert!(ready, "{what}:\n{}", view.screen_text());
+    };
+    // Where `text` stands, counted from 1 as the mouse reports it.
+    let place = |view: &Terminal, text: &str| {
+        let screen = view.screen_text();
+        let found = rows(&screen).iter().enumerate().find_map(|(y, row)| {
+            let x = row[..row.find(text)?].chars().count();
+            Some((x + 2, y + 1))
+        });
+        found.unwrap_or_else(|| panic!("no {text}:\n{screen}"))
+    };
+    let drag = |view: &Terminal, from: (usize, usize), to: (usize, usize)| {
+        let send = |code: u8, (x, y): (usize, usize), end: char| {
+            let event = format!("\x1b[<{code};{x};{y}{end}");
+            view.write_input(event.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        };
+        send(0, from, 'M');
+        send(32, to, 'M');
+        send(0, to, 'm');
+    };
+    let above = |screen: &str, first: &str, second: &str| {
+        let row = |name: &str| rows(screen).iter().position(|l| l.contains(name));
+        row(first).is_some() && row(first) < row(second)
+    };
+    let other = open_in_terminal(&home, &folders[0]);
+    ready(&other, "the first workspace", &|s| s.contains("  › cmd"));
+    leave(&other);
+    let view = open_in_terminal(&home, &folders[1]);
+    ready(&view, "by name", &|s| {
+        s.contains("  › cmd-2") && above(s, " alt", " ust")
+    });
+    view.write_input(b"\x02c").unwrap();
+    ready(&view, "a second tab", &|s| s.contains("  › cmd-3"));
+    std::thread::sleep(Duration::from_millis(700));
+
+    drag(&view, place(&view, " cmd-3 "), place(&view, "│cmd-2 "));
+    let moved = |s: &str| {
+        let top = s.lines().next().unwrap_or_default();
+        top.find("cmd-3")
+            .is_some_and(|at| at < top.find("│cmd-2 ").unwrap_or(0))
+    };
+    ready(&view, "the tab moved", &moved);
+    drag(&view, place(&view, " ust "), place(&view, " alt "));
+    ready(&view, "the workspace moved", &|s| above(s, " ust", " alt"));
+    std::thread::sleep(Duration::from_millis(500));
+    leave(&view);
+
+    let again = open_in_terminal(&home, &folders[1]);
+    let kept = |s: &str| moved(s) && above(s, " ust", " alt");
+    ready(&again, "both stay", &kept);
+    leave(&again);
 }
 
 /// The other one changed a name, which nobody hears of. The new tab is refused for that, and
@@ -400,23 +514,26 @@ fn what_is_typed_ahead_goes_to_the_terminal_that_was_started() {
         assert!(ready, "no {text}:\n{}", view.screen_text());
     };
     let first = open_in_terminal(&home, &work);
-    ready(&first, "1 running");
+    ready(&first, "  › cmd");
     let second = open_in_terminal(&home, &work);
-    ready(&second, "1 running");
+    ready(&second, "  › cmd");
     std::thread::sleep(Duration::from_secs(1));
     second.write_input(b"\x02,").unwrap();
     std::thread::sleep(Duration::from_millis(600));
     second.write_input(b"\x15sunucu\r").unwrap();
-    ready(&second, "1 sunucu");
+    ready(&second, " sunucu ");
 
     first.write_input(b"\x02c").unwrap();
     first.write_input(b"echo onden\r").unwrap();
-    ready(&first, "1 sunucu");
-    ready(&first, "2 running");
+    ready(&first, " sunucu ");
+    ready(&first, "  › cmd ");
     std::thread::sleep(Duration::from_secs(2));
     // In front, and not the one that was there before.
     let text = first.screen_text();
-    assert!(text.contains("2 cmd ") && text.contains("┏ cmd "), "{text}");
+    let top = text.lines().next().unwrap_or_default();
+    let (server, cmd) = (top.find("│sunucu "), top.find(" cmd "));
+    assert!(server.is_some() && server < cmd, "{text}");
+    assert!(!top.contains("│cmd"), "the new tab is in front: {text}");
     assert!(text.matches("onden").count() >= 2, "{text}");
     leave(&second);
     leave(&first);
@@ -429,7 +546,7 @@ fn reopening_a_workspace_brings_the_history_back_for_the_wheel() {
     std::fs::create_dir_all(&work).unwrap();
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("1 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 1));
     std::thread::sleep(Duration::from_secs(1));
     view.write_input(b"for /L %i in (1,1,80) do @echo satir-%i\r")
         .unwrap();
@@ -500,7 +617,7 @@ fn a_session_started_while_the_interface_is_open_comes_to_the_front() {
     std::fs::create_dir_all(&work).unwrap();
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("1 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 1));
     let out = home.weavr(&[
         "session",
         "start",
@@ -515,8 +632,8 @@ fn a_session_started_while_the_interface_is_open_comes_to_the_front() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        wait_until(Duration::from_secs(10), || screen().contains("2 running")
-            && screen().contains("┏ sonradan")),
+        wait_until(Duration::from_secs(10), || listed(&screen()) == 2
+            && screen().contains("  › sonradan")),
         "{}",
         screen()
     );
@@ -539,8 +656,8 @@ fn a_plain_weavr_opens_the_interface_and_workspaces_are_switched_with_the_mouse(
             screen()
         );
     };
-    shows("1 running");
-    shows("► birinci");
+    shows("  › cmd");
+    shows("▼ birinci");
     std::thread::sleep(Duration::from_secs(1));
     view.write_input(b"echo birinci-alan\r").unwrap();
     shows("birinci-alan");
@@ -551,10 +668,10 @@ fn a_plain_weavr_opens_the_interface_and_workspaces_are_switched_with_the_mouse(
     view.write_input(b"yok\r").unwrap();
     shows("There is no such folder.");
     view.write_input(b"\x7f\x7f\x7fikinci\r").unwrap();
-    shows("► ikinci");
+    shows("▼ ikinci");
     assert!(
         wait_until(Duration::from_secs(20), || home.sessions_json().len() == 2
-            && screen().contains("1 running")),
+            && listed(&screen()) == 2),
         "{}",
         screen()
     );
@@ -571,17 +688,17 @@ fn a_plain_weavr_opens_the_interface_and_workspaces_are_switched_with_the_mouse(
     click_text(&view, "Rename the tab");
     shows("Tab name");
     view.write_input("sunucu günlüğü\r".as_bytes()).unwrap();
-    shows("sunucu günlüğü ");
+    shows("sunucu günlüğü");
 
     // Back to the first: its session never stopped and its screen comes back.
-    click_text(&view, "  birinci");
-    shows("► birinci");
+    click_text(&view, " birinci");
+    shows("▼ birinci");
     shows("birinci-alan");
     let running = |v: &serde_json::Value| v["state"] == "running";
     assert!(home.sessions_json().iter().filter(|s| running(s)).count() >= 2);
 
     // A workspace whose sessions run stays on the list, with the reason.
-    let (col, row) = find(&screen(), "  ikinci").unwrap();
+    let (col, row) = find(&screen(), " ikinci").unwrap();
     view.write_input(&right_click_at(col + 3, row)).unwrap();
     shows("Take off the list");
     click_text(&view, "Take off the list");
@@ -692,11 +809,11 @@ async fn a_team_is_connected_and_created_without_leaving_the_interface() {
                 screen()
             );
         };
-        shows("1 running");
+        shows("  › cmd");
         std::thread::sleep(Duration::from_secs(1));
         // Looking around, longer than the interface's own refresh, reaches no server
         // (WR-PRD-01).
-        click_text(&view, "[Settings]");
+        click_text(&view, "☼ Settings");
         click_text_when(&view, "AI tools and");
         std::thread::sleep(Duration::from_millis(2500));
         view.write_input(b"\x1b").unwrap();
@@ -789,12 +906,15 @@ fn theme_and_language_are_chosen_in_settings_and_kept() {
     let home = TestHome::new();
     let work = home.path().join("ayar");
     std::fs::create_dir_all(&work).unwrap();
+    // The language of the computer is not looked for.
+    let settings = home.path().join("settings.json");
+    std::fs::write(settings, r#"{"welcomed":true,"language":"en"}"#).unwrap();
     // No language from the environment: the settings decide.
     let view = run_in_terminal(&home, &work, &[], &[("WEAVR_LANG", "")]);
     assert!(wait_until(Duration::from_secs(20), || {
-        view.screen_text().contains("1 running")
+        listed(&view.screen_text()) == 1
     }));
-    click_text(&view, "[Settings]");
+    click_text(&view, "☼ Settings");
     click_text_when(&view, "AI tools and");
     click_text_when(&view, "claude mcp add weavr -- weavr mcp");
     click_text_when(&view, "Back");
@@ -804,7 +924,7 @@ fn theme_and_language_are_chosen_in_settings_and_kept() {
     assert!(wait_until(Duration::from_secs(5), || {
         !view.screen_text().contains("High contrast")
     }));
-    click_text(&view, "[Settings]");
+    click_text(&view, "☼ Settings");
     assert!(wait_until(Duration::from_secs(5), || {
         view.screen_text().contains("‹ Night ›")
     }));
@@ -829,6 +949,42 @@ fn theme_and_language_are_chosen_in_settings_and_kept() {
     leave(&again);
 }
 
+/// Whatever the language of the computer is: what the interface opens in is kept, and commands
+/// follow it.
+#[test]
+fn the_first_start_chooses_a_language_and_keeps_it() {
+    use weavr_cli::messages::Messages;
+
+    let home = TestHome::fresh();
+    let work = home.path().join("proje");
+    std::fs::create_dir_all(&work).unwrap();
+    let settings = || std::fs::read_to_string(home.path().join("settings.json"));
+    let sessions = || {
+        let mut command = home.command(&["sessions"]);
+        text(&command.env_remove("WEAVR_LANG").output().unwrap().stdout)
+    };
+    assert!(sessions().contains("No sessions."), "a command is English");
+    assert!(settings().is_err(), "and looks for nothing");
+
+    let view = run_in_terminal(&home, &work, &[], &[("WEAVR_LANG", "")]);
+    let shown = || {
+        let screen = view.screen_text();
+        let greets = |id: &&str| {
+            let title = Messages::for_language(id).get("tui.welcome.title");
+            screen.contains(&title)
+        };
+        ["en", "tr"].into_iter().find(greets)
+    };
+    let opened = wait_until(Duration::from_secs(20), || shown().is_some());
+    assert!(opened, "{}", view.screen_text());
+    let language = shown().unwrap();
+    let kept: serde_json::Value = serde_json::from_str(&settings().unwrap()).unwrap();
+    assert_eq!(kept["language"], language);
+    leave(&view);
+    let heading = if language == "tr" { "DURUM" } else { "STATE" };
+    assert!(sessions().contains(heading), "{language}: {}", sessions());
+}
+
 #[test]
 fn the_first_run_greets_once_and_leaves_the_keyboard_to_the_shell() {
     let home = TestHome::fresh();
@@ -841,7 +997,7 @@ fn the_first_run_greets_once_and_leaves_the_keyboard_to_the_shell() {
         assert!(seen, "never {wanted}:\n{}", view.screen_text());
     };
     let view = open_in_terminal(&home, &work);
-    see(&view, "1 running");
+    see(&view, "  › cmd");
     see(&view, "Welcome to Weavr");
     std::thread::sleep(Duration::from_secs(1));
     view.write_input(b"echo go-%OS%\r").unwrap();
@@ -860,7 +1016,7 @@ fn the_first_run_greets_once_and_leaves_the_keyboard_to_the_shell() {
     // An Enter in the same moment would have been meant for the program.
     std::thread::sleep(Duration::from_secs(1));
     view.write_input(b"\r").unwrap();
-    see(&view, "1 running");
+    see(&view, "  › cmd");
     leave(&view);
 }
 
@@ -873,7 +1029,7 @@ fn no_color_draws_no_colour_and_keeps_everything_apart() {
     std::fs::write(home.path().join("settings.json"), r#"{"theme":"night"}"#).unwrap();
     let view = run_in_terminal(&home, &work, &[], &[("NO_COLOR", "1")]);
     let screen = || view.screen_text();
-    assert!(wait_until(Duration::from_secs(20), || screen().contains("1 running")));
+    assert!(wait_until(Duration::from_secs(20), || listed(&screen()) == 1));
     view.write_input(b"\x02w").unwrap();
     assert!(
         wait_until(Duration::from_secs(10), || screen().contains("› renksiz")
@@ -899,7 +1055,7 @@ fn no_color_draws_no_colour_and_keeps_everything_apart() {
     }
     let chosen = find(&screen(), "› renksiz").or_else(|| find(&screen(), "›•renksiz"));
     let chosen = cell(chosen.unwrap());
-    let tab = cell(find(&screen(), " 1 cmd ").unwrap());
+    let tab = cell(find(&screen(), " cmd ").unwrap());
     assert!(chosen.inverse() && chosen.bold(), "the selected row");
     assert!(tab.inverse() && tab.bold(), "the open tab");
     assert!(screen().contains('┏'), "the focused pane");
@@ -920,7 +1076,7 @@ fn an_agents_stage_is_followed_on_screen_and_the_bell_rings_when_it_finishes() {
     std::fs::copy(fake, &agent).unwrap();
     let view = open_in_terminal(&home, &work);
     assert!(wait_until(Duration::from_secs(20), || {
-        view.screen_text().contains("1 running")
+        listed(&view.screen_text()) == 1
     }));
     let mut output = view.subscribe();
     let command = format!(
@@ -928,7 +1084,7 @@ fn an_agents_stage_is_followed_on_screen_and_the_bell_rings_when_it_finishes() {
         agent.display()
     );
     view.write_input(command.as_bytes()).unwrap();
-    for stage in ["· thinking", "· running a tool", "· finished"] {
+    for stage in [" working ", " done "] {
         assert!(
             wait_until(Duration::from_secs(20), || view
                 .screen_text()
@@ -964,7 +1120,7 @@ fn an_agent_whose_shell_still_runs_has_not_finished() {
             view.screen_text()
         );
     };
-    sees("1 running");
+    sees("  › cmd");
     let mut output = view.subscribe();
     let mut rang = || {
         let mut rings = 0;
@@ -980,11 +1136,11 @@ fn an_agent_whose_shell_still_runs_has_not_finished() {
         agent.display()
     );
     view.write_input(command.as_bytes()).unwrap();
-    sees("· background work");
+    sees(" bg work ");
     sees("└─ $ shell");
     assert_eq!(rang(), 0, "it has not finished yet");
-    assert!(!view.screen_text().contains("· finished"));
-    sees("· finished");
+    assert!(!view.screen_text().contains(" done "));
+    sees(" done ");
     assert!(!view.screen_text().contains("$ shell"));
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(rang(), 1, "it finished once");
@@ -1032,15 +1188,16 @@ fn a_tool_installed_as_a_script_starts_and_leaves_a_shell() {
             view.screen_text()
         );
     };
-    sees("1 running");
+    sees("  › cmd");
     click_text(&view, "[+ New]");
     sees("Claude Code");
     click_text(&view, "Claude Code");
-    sees("2 running");
-    // Its name and the tool's, in the column.
-    sees("claude Claude Code");
+    sees("    cmd ");
+    // Its name and how it stands, in the column.
+    sees("  › claude ");
+    sees(" working ");
     std::fs::write(home.path().join("exit"), "").unwrap();
-    sees("· claude     ");
+    sees("  › claude            ");
     assert!(!view.screen_text().contains("YANLIS-ARAC"));
     view.write_input(b"echo kabuk-kaldi\r").unwrap();
     assert!(
@@ -1080,15 +1237,15 @@ fn the_list_of_agents_leads_to_one_in_another_workspace() {
             view.screen_text()
         );
     };
-    sees("& api");
-    sees("► proje");
+    sees(" bg work ");
+    sees("▼ proje");
     assert!(!view.screen_text().contains("BURADAYIM"));
     view.write_input(b"\x02a").unwrap();
     sees("api · Claude Code · background work running · sunucu");
     view.write_input(b"\r").unwrap();
-    sees("► sunucu");
+    sees("▼ sunucu");
     sees("BURADAYIM");
-    sees("┏ api · background work");
+    sees("  › api ");
     view.write_input(b"\x02d").unwrap();
 }
 
@@ -1120,8 +1277,8 @@ fn a_program_that_ended_before_the_interface_was_opened_has_a_tab() {
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
     let shows = |text: &str| wait_until(Duration::from_secs(20), || screen().contains(text));
-    assert!(shows("2 migrate"), "{}", screen());
-    click_text(&view, "2 migrate");
+    assert!(shows("    migrate"), "{}", screen());
+    click_text(&view, "    migrate");
     assert!(shows("3 tables changed"), "{}", screen());
     assert!(shows("Ended, exit code 4"), "{}", screen());
     std::thread::sleep(Duration::from_secs(1));
@@ -1136,7 +1293,7 @@ fn a_program_that_ended_before_the_interface_was_opened_has_a_tab() {
     std::thread::sleep(Duration::from_secs(4));
     let screen = view.screen_text();
     assert!(
-        screen.contains("1 running") && !screen.contains("migrate"),
+        listed(&screen) == 1 && !screen.contains("migrate"),
         "{screen}"
     );
     view.write_input(b"\x02d").unwrap();
@@ -1168,7 +1325,7 @@ fn after_the_service_stopped_every_tab_keeps_its_name_and_starts_again() {
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
     let shows = |text: &str| wait_until(Duration::from_secs(20), || screen().contains(text));
-    assert!(shows("2 deploy"), "{}", screen());
+    assert!(shows("    deploy"), "{}", screen());
     let before = names();
     assert_eq!(before.len(), 2, "{before:?}");
     view.write_input(b"\x02d").unwrap();
@@ -1178,7 +1335,7 @@ fn after_the_service_stopped_every_tab_keeps_its_name_and_starts_again() {
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
     let shows = |text: &str| wait_until(Duration::from_secs(20), || screen().contains(text));
-    assert!(shows("2 deploy"), "{}", screen());
+    assert!(shows("    deploy"), "{}", screen());
     // The shell in front.
     assert!(shows("Stopped with Weavr"), "{}", screen());
     assert!(names().is_empty(), "nothing starts by itself");
@@ -1186,7 +1343,7 @@ fn after_the_service_stopped_every_tab_keeps_its_name_and_starts_again() {
     click_text(&view, "[Start again]");
     let running = |count| wait_until(Duration::from_secs(20), || names().len() == count);
     assert!(running(1), "{}", screen());
-    click_text(&view, "2 deploy");
+    click_text(&view, "    deploy");
     assert!(shows("Stopped with Weavr"), "{}", screen());
     std::thread::sleep(Duration::from_secs(1));
     click_text(&view, "[Start again]");
@@ -1220,8 +1377,8 @@ fn a_program_that_ended_keeps_its_last_screen_and_starts_again() {
     let view = open_in_terminal(&home, &work);
     let screen = || view.screen_text();
     let shows = |text: &str| wait_until(Duration::from_secs(20), || screen().contains(text));
-    assert!(shows("2 deploy"), "{}", screen());
-    click_text(&view, "2 deploy");
+    assert!(shows("    deploy"), "{}", screen());
+    click_text(&view, "    deploy");
     assert!(shows("refused"), "{}", screen());
     view.write_input(b" ").unwrap();
     assert!(shows("Ended, exit code 3"), "{}", screen());
@@ -1257,9 +1414,9 @@ fn a_program_that_ended_keeps_its_last_screen_and_starts_again() {
         "echo broken& ping -n 9 127.0.0.1>nul& exit 2",
         &other,
     );
-    assert!(shows("· build"), "{}", screen());
-    assert!(shows("✗ build"), "{}", screen());
-    click_text(&view, "✗ build");
+    assert!(shows("    build"), "{}", screen());
+    assert!(shows(" failed "), "{}", screen());
+    click_text(&view, " failed ");
     assert!(
         shows("broken") && shows("Ended, exit code 2"),
         "{}",
@@ -1298,8 +1455,8 @@ fn a_last_screen_that_went_with_the_service_is_told_as_gone() {
         assert!(there, "{text}:\n{}", view.screen_text());
     };
     let view = open_in_terminal(&home, &work);
-    shows(&view, "2 quiet");
-    click_text(&view, "2 quiet");
+    shows(&view, "    quiet");
+    click_text(&view, "    quiet");
     std::thread::sleep(Duration::from_secs(1));
     view.write_input(b" ").unwrap();
     shows(&view, "Ended, exit code 3");
@@ -1316,7 +1473,7 @@ fn a_last_screen_that_went_with_the_service_is_told_as_gone() {
     let view = open_in_terminal(&home, &work);
     shows(&view, "Ended, exit code 3");
     shows(&view, GONE);
-    click_text(&view, "1 ");
+    click_text(&view, "    cmd");
     shows(&view, "Stopped with Weavr");
     shows(&view, GONE);
     std::thread::sleep(Duration::from_secs(1));
@@ -1324,6 +1481,19 @@ fn a_last_screen_that_went_with_the_service_is_told_as_gone() {
     let left = || view.screen_text().contains(GONE);
     assert!(wait_until(Duration::from_secs(20), || !left()));
     leave(&view);
+}
+
+/// Whether this row of the left column is a terminal's.
+fn is_terminal(row: &str) -> bool {
+    let name = row.strip_prefix("  › ").or(row.strip_prefix("    "));
+    name.is_some_and(|name| !name.starts_with([' ', '├', '└', '…', '│', '┃']))
+}
+
+/// How many terminals the left column has. It has none before the interface is drawn.
+fn listed(screen: &str) -> usize {
+    let column = |row: &String| row.chars().take(28).collect::<String>();
+    let all = rows(screen);
+    all.iter().map(column).filter(|r| is_terminal(r)).count()
 }
 
 /// Two interfaces on one workspace: neither undoes what the other did.
@@ -1336,12 +1506,12 @@ fn a_change_in_another_window_is_followed_and_not_undone() {
     let running = |view: &Terminal, n: &str| {
         wait_until(Duration::from_secs(20), || view.screen_text().contains(n))
     };
-    assert!(running(&first, "1 running"), "{}", first.screen_text());
+    assert!(running(&first, "  › cmd"), "{}", first.screen_text());
     let second = open_in_terminal(&home, &work);
-    assert!(running(&second, "1 running"), "{}", second.screen_text());
+    assert!(running(&second, "  › cmd"), "{}", second.screen_text());
     first.write_input(b"\x02%").unwrap();
-    assert!(running(&first, "2 running"), "{}", first.screen_text());
-    assert!(running(&second, "2 running"), "{}", second.screen_text());
+    assert!(running(&first, "cmd-2"), "{}", first.screen_text());
+    assert!(running(&second, "cmd-2"), "{}", second.screen_text());
     std::thread::sleep(Duration::from_secs(1));
     // The second one's next change is made on a layout that is out of date.
     second.write_input(b"\x02,").unwrap();
@@ -1399,9 +1569,9 @@ fn a_line_broken_at_the_pane_edge_is_one_in_a_real_terminal() {
         });
         assert!(ready, "not {n} prompts on:\n{}", screen());
     };
-    sees(&view, "1 running");
+    sees(&view, "  › cmd");
     view.write_input(b"\x02%").unwrap();
-    sees(&view, "2 running");
+    sees(&view, "cmd-2");
     prompts(2);
     let address = "https://example.com/orders/2026/december/overview/page";
     view.write_input(format!("echo {address}\r").as_bytes())

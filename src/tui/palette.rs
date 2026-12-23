@@ -10,11 +10,11 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use super::app::App;
 use super::field::{Field, in_sight};
 use super::hits::{clip, contains, width};
-use super::keymap::{self, COMMANDS, Needs};
+use super::keymap::{COMMANDS, Needs};
 use super::keys::TuiCommand;
 use super::launch::{What, Where};
 use super::meant::Spot;
-use super::overlay::{Action, Key, Outcome, Overlay, Page, draw_row, key_in, title};
+use super::overlay::{Action, Key, Outcome, Overlay, Page, draw_row, title};
 use super::theme::{self, AUTO, Theme};
 use super::watch::Mark;
 use crate::messages::{LANGUAGES, Messages};
@@ -54,8 +54,6 @@ pub struct Entry {
     /// A sign before the text, which nobody types.
     sign: Option<char>,
     pub text: String,
-    /// On the right: its shortcut, or the tab a terminal is in.
-    aside: String,
     pub action: Action,
     /// Not shown until something is typed.
     only_found: bool,
@@ -76,8 +74,7 @@ enum Row {
 pub struct Palette {
     title: String,
     headings: [(Section, String); 5],
-    /// What the keys do, and what is said when nothing matches or more follows.
-    keys: String,
+    /// What is said when nothing matches or more follows.
     none: (String, String),
     more: (String, String),
     pub entries: Vec<Entry>,
@@ -94,7 +91,6 @@ struct Rects {
     rule: Rect,
     rows: Vec<(Rect, Row)>,
     more: Option<(Rect, String)>,
-    keys: Rect,
 }
 
 /// Lower case, with the letters Turkish adds to the alphabet as their plain relatives: whoever
@@ -162,7 +158,6 @@ impl Palette {
                 Section::Set,
             ]
             .map(|s| (s, texts.get(s.key()))),
-            keys: texts.get("tui.keys.panel"),
             none: around("tui.commands.none", "text"),
             more: around("tui.commands.more", "count"),
             entries,
@@ -230,7 +225,7 @@ impl Palette {
             }
         };
         let rows = self.rows();
-        let room = usize::from(high.saturating_sub(5));
+        let room = usize::from(high.saturating_sub(4));
         let chosen = self.found.get(self.selected);
         let at = rows
             .iter()
@@ -257,8 +252,11 @@ impl Palette {
             rule: row(1),
             rows: rows.map(|(i, r)| (row(2 + i - first), r)).collect(),
             more: more.filter(|_| room > 0),
-            keys: row(2 + room),
         }
+    }
+
+    pub(super) fn outer(&self, area: Rect) -> Rect {
+        self.rects(area).outer
     }
 
     fn step(&mut self, down: bool, rows: usize) {
@@ -309,10 +307,6 @@ impl Palette {
 
     pub fn click(&mut self, area: Rect, col: u16, row: u16) -> Outcome {
         let rects = self.rects(area);
-        if contains(rects.keys, col, row) {
-            let key = key_in(&self.keys, col.saturating_sub(rects.keys.x + 1));
-            return key.map_or(Outcome::Stay, |key| self.key(key, area));
-        }
         let hit = rects.rows.iter().find(|(r, _)| contains(*r, col, row));
         match hit {
             Some((_, Row::Entry(index))) => Outcome::Run(self.entries[*index].action.clone()),
@@ -347,7 +341,6 @@ impl Palette {
         };
         let rule = "─".repeat(usize::from(rects.rule.width));
         plain(frame, rects.rule, &rule, theme.border());
-        plain(frame, rects.keys, &format!(" {}", self.keys), theme.muted());
         if let Some((rect, text)) = &rects.more {
             plain(frame, *rect, text, theme.muted());
         }
@@ -376,16 +369,10 @@ impl Palette {
                 Row::Entry(index) => {
                     let entry = &self.entries[*index];
                     let sign = entry.sign.map(|s| format!("{s} ")).unwrap_or_default();
-                    let aside = match entry.aside.as_str() {
-                        "" => " ".to_owned(),
-                        text => format!("  {text} "),
-                    };
-                    let room = rect.width.saturating_sub(1 + width(&aside));
-                    let mut text = clip(&format!("{sign}{}", entry.text), room);
-                    let gap = room.saturating_sub(width(&text));
-                    text.push_str(&" ".repeat(usize::from(gap)));
+                    let room = rect.width.saturating_sub(2);
+                    let text = clip(&format!("{sign}{}", entry.text), room);
                     let chosen = self.found.get(self.selected) == Some(index);
-                    draw_row(frame, *rect, &format!("{text}{aside}"), chosen, theme);
+                    draw_row(frame, *rect, &text, chosen, theme);
                 }
             }
         }
@@ -429,11 +416,10 @@ impl App {
     }
 
     fn entries(&self, area: Rect) -> Vec<Entry> {
-        let entry = |section, text: String, aside: String, action| Entry {
+        let entry = |section, text: String, action| Entry {
             section,
             sign: None,
             text,
-            aside,
             action,
             only_found: false,
             words: String::new(),
@@ -458,31 +444,22 @@ impl App {
                     true => "tui.menu.close_ended".to_owned(),
                     false => format!("tui.cmd.{}", c.name),
                 };
-                let keys = keymap::shortcut(c.id).unwrap_or_default();
                 Entry {
                     words: self.words(match c.id {
                         TuiCommand::Grow(_) => "grow",
                         _ => c.name,
                     }),
-                    ..entry(section, self.texts.get(&text), keys, Action::Do(c.id))
+                    ..entry(section, self.texts.get(&text), Action::Do(c.id))
                 }
             })
         };
         let mut all = self.terminal_entries();
         for index in 0..self.layout.tabs.len() {
-            let label = self.tab_label(index);
-            let name = label
-                .split_once(' ')
-                .map_or(label.as_str(), |(_, name)| name);
-            let text = self.texts.fmt("tui.commands.tab", &[("name", name)]);
+            let name = self.tab_label(index);
+            let text = self.texts.fmt("tui.commands.tab", &[("name", &name)]);
             all.push(Entry {
                 only_found: true,
-                ..entry(
-                    Section::Go,
-                    text,
-                    self.tab_aside(index),
-                    Action::GoToTab(index),
-                )
+                ..entry(Section::Go, text, Action::GoToTab(index))
             });
         }
         for (index, workspace) in self.workspaces().iter().enumerate() {
@@ -491,7 +468,7 @@ impl App {
             let action = Action::OpenWorkspace(workspace.path.clone());
             all.push(Entry {
                 only_found: true,
-                ..entry(Section::Go, text, String::new(), action)
+                ..entry(Section::Go, text, action)
             });
         }
         let mut without: Vec<Entry> = commands(Section::Weavr).collect();
@@ -508,7 +485,7 @@ impl App {
                     Action::Continue(_) => "continue",
                     _ => "again",
                 }),
-                ..entry(Section::Do, item.label, String::new(), item.action)
+                ..entry(Section::Do, item.label, item.action)
             });
         }
         all.extend(commands(Section::Do));
@@ -516,20 +493,20 @@ impl App {
             let text = self.texts.get("tui.menu.paste");
             all.push(Entry {
                 words: self.words("paste"),
-                ..entry(Section::Do, text, String::new(), Action::Paste(session))
+                ..entry(Section::Do, text, Action::Paste(session))
             });
         }
         if self.some_left() {
             let text = self.texts.get("tui.commands.continue_all");
             all.push(Entry {
                 words: self.words("continue"),
-                ..entry(Section::Do, text, String::new(), Action::ContinueAll)
+                ..entry(Section::Do, text, Action::ContinueAll)
             });
         }
         if let Some(item) = self.close_ended_item() {
             all.push(Entry {
                 words: self.words("close_ended"),
-                ..entry(Section::Do, item.label, String::new(), item.action)
+                ..entry(Section::Do, item.label, item.action)
             });
         }
         for tool in self.installed.iter().flatten() {
@@ -539,7 +516,7 @@ impl App {
             let action = Action::Start(What::Tool(*tool), Where::Tab);
             all.push(Entry {
                 only_found: true,
-                ..entry(Section::Do, text, String::new(), action)
+                ..entry(Section::Do, text, action)
             });
         }
         all.extend(commands(Section::Open));
@@ -553,13 +530,13 @@ impl App {
             let action = Action::OpenPage(page);
             all.push(Entry {
                 words: self.words(words),
-                ..entry(Section::Open, self.texts.get(key), String::new(), action)
+                ..entry(Section::Open, self.texts.get(key), action)
             });
         }
         if let Some(text) = self.update_name() {
             all.push(Entry {
                 words: self.words("update"),
-                ..entry(Section::Open, text, String::new(), Action::ShowUpdates)
+                ..entry(Section::Open, text, Action::ShowUpdates)
             });
         }
         for address in self.links_in_focus(area) {
@@ -570,25 +547,20 @@ impl App {
             all.push(Entry {
                 only_found: true,
                 words: self.words("link"),
-                ..entry(
-                    Section::Open,
-                    text,
-                    String::new(),
-                    Action::OpenLink(address),
-                )
+                ..entry(Section::Open, text, Action::OpenLink(address))
             });
         }
         let mouse = self.texts.get("tui.commands.mouse");
         all.push(Entry {
             only_found: true,
             words: self.words("mouse"),
-            ..entry(Section::Open, mouse, String::new(), Action::MouseHelp)
+            ..entry(Section::Open, mouse, Action::MouseHelp)
         });
         let font = self.texts.get("tui.commands.font");
         all.push(Entry {
             only_found: true,
             words: self.words("font"),
-            ..entry(Section::Open, font, String::new(), Action::FontHelp)
+            ..entry(Section::Open, font, Action::FontHelp)
         });
         all.extend(self.setting_entries());
         all
@@ -599,12 +571,6 @@ impl App {
         let key = format!("tui.words.{name}");
         let words = self.texts.get(&key);
         if words == key { String::new() } else { words }
-    }
-
-    fn tab_aside(&self, index: usize) -> String {
-        let number = (index + 1).to_string();
-        self.texts
-            .fmt("tui.commands.tab_number", &[("number", &number)])
     }
 
     /// Every terminal that is known, the most pressing first and the one with the keyboard last:
@@ -620,7 +586,6 @@ impl App {
             about.extend(state.map(|key| self.texts.get(key)));
             about.extend(place.agent);
             about.push(place.place);
-            let tab = place.tab.map(|tab| self.tab_aside(tab));
             let urgency = match place.mark {
                 _ if here.as_ref() == Some(&place.id) => HERE,
                 Some(Mark::Waiting) => 0,
@@ -632,7 +597,6 @@ impl App {
                 section: Section::Go,
                 sign: Some(sign),
                 text: about.join(" · "),
-                aside: tab.unwrap_or_default(),
                 action: Action::GoTo(place.id),
                 only_found: false,
                 words: place.alias,
@@ -655,7 +619,6 @@ impl App {
             section: Section::Set,
             sign: None,
             text: format!("{}: {value}", self.texts.get(title)),
-            aside: String::new(),
             action,
             only_found: false,
             words,
@@ -777,6 +740,7 @@ mod tests {
             path: path.into(),
             title: None,
             running: 2,
+            place: None,
         };
         app.set_workspaces(vec![
             workspace("C:/code/shop-api"),
@@ -814,18 +778,15 @@ mod tests {
     }
 
     #[test]
-    fn space_after_the_prefix_f1_and_both_buttons_open_it() {
+    fn space_after_the_prefix_f1_and_the_button_open_it() {
         for key in [&b"\x02 "[..], b"\x1bOP", b"\x1b[11~"] {
             let mut app = app("en");
             assert!(app.on_keys(key, AREA).is_empty());
             palette(&app);
         }
-        for (x, y) in [(2, 0), (45, 23)] {
-            let mut app = app("en");
-            let press = format!("\x1b[<0;{};{}M", x + 1, y + 1);
-            app.on_keys(press.as_bytes(), AREA);
-            palette(&app);
-        }
+        let mut app = app("en");
+        app.on_keys(b"\x1b[<0;3;1M", AREA);
+        palette(&app);
     }
 
     #[test]
@@ -834,27 +795,25 @@ mod tests {
         app.on_keys(b"\x02 ", AREA);
         let shown = rows(&app, (80, 24));
         let text = shown.join("\n");
-        assert!(shown[2].contains("┌ Commands ─"), "{text}");
-        assert!(shown[3].contains("│ > "), "{text}");
-        assert!(shown[5].contains("│ Go to  "), "{text}");
+        assert!(shown[1].contains("┌ Commands ─"), "{text}");
+        assert!(shown[2].contains("│ > "), "{text}");
+        assert!(shown[4].contains("│ Go to  "), "{text}");
         assert!(
-            shown[6].contains("│›! cart · waiting for you · OpenCode · shop-web"),
+            shown[5].contains("│›! cart · waiting for you · OpenCode · shop-web"),
             "{text}"
         );
-        assert!(shown[7].contains("│ · dev · shop-api "), "{text}");
-        assert!(shown[7].contains("tab 2 │"), "{text}");
+        assert!(shown[6].contains("│ · dev · shop-api "), "{text}");
         assert!(
-            shown[8].contains("│ Do  "),
+            shown[7].contains("│ Do  "),
             "where one is already is only found by name: {text}"
         );
-        assert!(shown[9].contains("New terminal…") && shown[9].contains("Ctrl+B C │"));
-        assert!(shown[10].contains("Split side by side") && shown[10].contains("Ctrl+B % │"));
+        assert!(shown[8].contains("New terminal…"));
+        assert!(shown[9].contains("Split side by side"));
         assert!(
             shown[17].contains("↓ ") && shown[17].contains(" more"),
             "{text}"
         );
-        assert!(shown[18].contains("Enter do it"), "{text}");
-        assert!(shown[19].contains('└'), "18 rows: {text}");
+        assert!(shown[18].contains('└'), "18 rows: {text}");
     }
 
     #[test]
@@ -864,7 +823,7 @@ mod tests {
             app.on_keys(b"\x02 ", AREA);
             let entries = palette(&app).entries.clone();
             for (index, entry) in entries.iter().enumerate() {
-                let all = format!("{} {}", entry.text, entry.aside);
+                let all = &entry.text;
                 assert!(
                     !all.contains("tui.") && !all.contains('{'),
                     "{language}: {all}"
@@ -1165,10 +1124,7 @@ mod tests {
         app.on_keys(b"\x02 xyzxyz", AREA);
         assert!(found(&app).is_empty());
         let text = rows(&app, (80, 24)).join("\n");
-        assert!(
-            text.contains("Nothing is called \"xyzxyz\". Esc clears the field."),
-            "{text}"
-        );
+        assert!(text.contains("Nothing is called \"xyzxyz\"."), "{text}");
         assert!(app.on_keys(b"\r", AREA).is_empty());
         app.on_keys(b"\x1b", AREA);
         app.on_idle(AREA);
@@ -1208,7 +1164,7 @@ mod tests {
     fn a_click_chooses_and_the_wheel_reaches_the_end() {
         let mut app = app("en");
         app.on_keys(b"\x02 ", AREA);
-        app.on_keys(b"\x1b[<0;30;8M", AREA);
+        app.on_keys(b"\x1b[<0;30;7M", AREA);
         assert_eq!(
             (app.focused_pane(), app.overlay.is_none()),
             (app.layout.active().map(|t| t.focus), true)
@@ -1245,12 +1201,7 @@ mod tests {
         app.layout.active_tab = 1;
         app.on_output(&sid('d'), b"\x1b[?1049h");
         assert_eq!(f1(&mut app), typed('d', b"\x1bOP"));
-        assert!(
-            rows(&app, (120, 35))[34].contains("Space [Commands]"),
-            "says the way there is"
-        );
         app.on_output(&sid('d'), b"\x1b[?1049l");
-        assert!(rows(&app, (120, 35))[34].contains("F1 [Commands]"));
         assert_eq!(app.on_keys(b"\x02\x1bOP", AREA), typed('d', b"\x1bOP"));
         assert_eq!(app.on_keys(b"\x02\x1b[11~", AREA), typed('d', b"\x1b[11~"));
         app.act(Action::ToggleF1, AREA, &mut Vec::new());

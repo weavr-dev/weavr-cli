@@ -1,5 +1,4 @@
-//! The person's own browsers in the interface (`remote-1` §4.2): the marker while one is
-//! connected, and the windows behind "Remote access" in the settings.
+//! The person's own browsers in the interface (`remote-1` §4.2): the sign while one is connected, and the windows behind "Remote access" in the settings.
 
 use std::time::{Duration, Instant};
 
@@ -8,9 +7,9 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::app::{App, Effect, Notice};
-use super::hits;
-use super::marker::Marker;
-use super::overlay::{Action, Item, Overlay, Page, Panel, wrap};
+use super::hits::{self, width};
+use super::overlay::{Action, Input, Item, Overlay, Page, Panel, wrap};
+use super::shown::NAMES_FROM;
 use super::theme::Theme;
 use crate::browsers::{Arrivals, lasted, shown};
 use crate::ipc::{PairCode, PairState, RemoteConnected, RemoteStatus};
@@ -20,8 +19,6 @@ use crate::output::now_ms;
 /// How long the interface says what cutting did.
 const NOTE: Duration = Duration::from_secs(20);
 const NOTE_WIDTH: u16 = 72;
-/// Rows the interface needs to have one for the marker: tabs, a line of a pane, the status bar.
-const LEAST_ROWS: u16 = 5;
 
 /// A pairing code this interface asked for.
 pub struct Code {
@@ -48,6 +45,8 @@ pub struct Browsers {
     pub forgetting: String,
     /// What cutting did, and since when that is shown.
     note: Option<(Instant, String)>,
+    /// Fields with something typed in them, while what the sign opened is in their place.
+    under: Vec<Overlay>,
 }
 
 impl Browsers {
@@ -69,43 +68,36 @@ impl Browsers {
 }
 
 impl App {
-    /// Whether the marker has room in a terminal of this size. Only then does this interface
-    /// tell the service that it shows it.
-    pub fn can_show_marker(&self, area: Rect) -> bool {
-        area.height >= LEAST_ROWS && Marker::fits(&self.texts, area.width)
-    }
-
-    /// The marker, in the row above the status bar, while a browser is connected.
-    pub(super) fn marker(&self, area: Rect) -> Option<Marker> {
-        let connected = self.browsers.connected();
-        if connected.is_empty() || !self.can_show_marker(area) {
+    /// The sign that a browser is connected, at the right end of the last row. On a very narrow
+    /// terminal only its light is left.
+    pub(super) fn sign(&self, area: Rect) -> Option<(Rect, String)> {
+        if self.browsers.connected().is_empty() || area.width < 3 {
             return None;
         }
-        let row = Rect {
-            y: area.y + area.height - 2,
-            height: 1,
-            ..area
+        let sign = self.texts.get("tui.marker.sign");
+        let sign = match area.width >= NAMES_FROM {
+            true => format!(" {sign} "),
+            false => format!(" {} ", sign.chars().take(1).collect::<String>()),
         };
-        Some(Marker::new(&self.texts, connected, now_ms(), row))
+        let wide = width(&sign);
+        let y = area.bottom().saturating_sub(1);
+        Some((Rect::new(area.right() - wide, y, wide, 1), sign))
     }
 
-    /// The part of `area` that the marker leaves to the panes and the lists beside them; the
-    /// status bar counts as in it.
-    pub(super) fn above_marker(&self, area: Rect) -> Rect {
-        Rect {
-            height: area.height - u16::from(self.marker(area).is_some()),
-            ..area
+    /// Drawn after everything else: nothing may cover it (WR-UI-10).
+    pub(super) fn render_sign(&self, frame: &mut Frame<'_>, area: Rect) {
+        if let Some((rect, sign)) = self.sign(area) {
+            frame.render_widget(Clear, rect);
+            let sign = Paragraph::new(sign).style(self.theme.recording());
+            frame.render_widget(sign, rect);
         }
     }
 
-    /// Where windows may be: nothing covers the marker.
+    /// Where windows may be: the last row stays free, unless there are few.
     pub(super) fn window_area(&self, area: Rect) -> Rect {
-        match self.marker(area) {
-            Some(_) => Rect {
-                height: area.height - 2,
-                ..area
-            },
-            None => area,
+        Rect {
+            height: area.height - u16::from(area.height > 6),
+            ..area
         }
     }
 
@@ -119,19 +111,28 @@ impl App {
         }
     }
 
-    /// Whether a click at (`col`, `row`) is on the marker or on the note about the cut, which
-    /// come before everything else.
-    pub(super) fn click_marker(
+    /// Whether a click at (`col`, `row`) is on the sign or on the note about the cut, which come
+    /// before everything else.
+    pub(super) fn click_sign(
         &mut self,
         area: Rect,
         (col, row): (u16, u16),
         effects: &mut Vec<Effect>,
     ) -> bool {
-        if self
-            .marker(area)
-            .is_some_and(|m| m.button.y == row && col < area.x + area.width)
-        {
-            self.cut_browsers(effects);
+        let sign = self.sign(area);
+        if sign.is_some_and(|(rect, _)| hits::contains(rect, col, row)) {
+            self.help = false;
+            if self.page().is_some_and(|(page, _)| page == Page::Connected) {
+                self.overlay = None;
+                self.field_again();
+                return true;
+            }
+            if let Some(Overlay::Input(input)) = &self.overlay
+                && input.is_changed()
+            {
+                self.browsers.under.extend(self.overlay.take());
+            }
+            self.open_page(Page::Connected, effects);
             return true;
         }
         let note = self.note_box(area);
@@ -143,12 +144,37 @@ impl App {
         false
     }
 
+    /// Shows the field again that the sign's menu took the place of.
+    pub(super) fn field_again(&mut self) {
+        if self.overlay.is_none() {
+            self.overlay = self.browsers.under.pop();
+        }
+    }
+
+    /// The fields that are open, the one in front first.
+    pub(super) fn fields(&mut self) -> impl Iterator<Item = &mut Input> {
+        let under = self.browsers.under.iter_mut().rev();
+        let all = self.overlay.iter_mut().chain(under);
+        all.filter_map(|open| match open {
+            Overlay::Input(input) => Some(input),
+            _ => None,
+        })
+    }
+
+    /// Drops the fields that wait behind the sign's menu, but for those that `stay`.
+    pub(super) fn keep_fields(&mut self, stay: impl Fn(&Overlay) -> bool) {
+        self.browsers.under.retain(stay);
+    }
+
     /// The service's word on remote access; `None` when it gives none. `true` if a browser came
     /// since the last time: that rings, also with the sounds turned off, as it is a warning.
     #[must_use]
     pub fn browsers_told(&mut self, status: Option<RemoteStatus>) -> bool {
         let last = status.as_ref().map(|s| s.last_arrival);
         self.browsers.status = status;
+        if self.page().is_some_and(|(page, _)| page == Page::Connected) {
+            self.refresh_page();
+        }
         last.is_some_and(|last| self.browsers.arrivals.news(last))
     }
 
@@ -206,6 +232,11 @@ impl App {
         }
     }
 
+    /// Whether a browser is connected now.
+    pub(super) fn is_watched(&self) -> bool {
+        !self.browsers.connected().is_empty()
+    }
+
     fn logged_in(&self) -> bool {
         self.team.account.is_some() && !self.team.lost()
     }
@@ -244,6 +275,29 @@ impl App {
             lines.push(texts.get("tui.browsers.none"));
         }
         lines
+    }
+
+    /// What the sign opens: who is connected, and how to end it.
+    pub(super) fn connected_panel(&self) -> Panel {
+        let texts = &self.texts;
+        let each = self.browsers.connected().iter().map(|c| {
+            let name = shown(&c.label, &c.browser_id);
+            format!("{name} · {}", lasted(texts, now_ms() - c.since_ms))
+        });
+        let also = texts.get("tui.marker.also_off");
+        let settings = Action::OpenPage(Page::Browsers);
+        Panel {
+            page: Some(Page::Connected),
+            // In the corner, above the sign.
+            at: Some((u16::MAX, u16::MAX)),
+            title: texts.get("tui.marker.connected"),
+            lines: each.chain([String::new(), also]).collect(),
+            items: vec![
+                self.item("tui.marker.disconnect", Action::TurnBrowsersOff),
+                self.item("tui.marker.settings", settings),
+            ],
+            ..Panel::default()
+        }
     }
 
     pub(super) fn browsers_items(&self) -> Vec<Item> {
@@ -400,7 +454,6 @@ mod tests {
         width: 80,
         height: 24,
     };
-    const MARKER_ROW: usize = 22;
     const CUT: &[Effect] = &[Effect::CutBrowsers];
     const CODE: &str = "7K3M-Q2XV-9TBD-H4NE";
 
@@ -420,8 +473,8 @@ mod tests {
         rows(app, AREA).join("\n")
     }
 
-    fn marker_row(app: &App) -> String {
-        rows(app, AREA)[MARKER_ROW].clone()
+    fn has_sign(app: &App) -> bool {
+        rows(app, AREA)[23].ends_with(" ● REC ")
     }
 
     /// The window's text without its border and line breaks.
@@ -483,54 +536,41 @@ mod tests {
         press(app, col, row)
     }
 
+    /// Opens what the sign leads to.
+    fn press_sign(app: &mut App) {
+        app.a_while_later(AREA);
+        assert!(press(app, 75, 23).is_empty(), "a click cuts nothing off");
+        assert_eq!(app.overlay_page(), Some(Page::Connected));
+        app.a_while_later(AREA);
+    }
+
     #[test]
-    fn a_long_or_missing_name_leaves_room_for_the_time_and_the_button() {
+    fn the_menu_of_the_sign_names_every_browser_also_with_a_long_or_no_name() {
         let long = "x".repeat(64);
-        for (labels, parts) in [
-            (vec![long.as_str()], ["xxxxxxxx", "…", "1 saat 5 dakikadır"]),
-            (vec![""], ["rbr_01121", " · ", "1 saat 5 dakikadır"]),
-            (
-                vec![&long, "Safari", ""],
-                ["xxxx", "… +2", "1 saat 5 dakikadır"],
-            ),
-        ] {
-            let mut app = app();
-            let _ = app.browsers_told(Some(status(&labels)));
-            let row = marker_row(&app);
-            for part in parts {
-                assert!(row.contains(part), "{part}: {row}");
-            }
-            assert!(row.contains("Tarayıcı bağlı"), "{row}");
-            assert!(row.trim_end().ends_with("[ Kes: Ctrl+B k ]"), "{row}");
+        let mut app = app();
+        let _ = app.browsers_told(Some(status(&[&long, "Safari", ""])));
+        press_sign(&mut app);
+        let all = said(&app);
+        for part in ["Tarayıcı bağlı", "xxxxxxxx", "Safari · ", "rbr_21121"] {
+            assert!(all.contains(part), "{part}: {all}");
         }
-    }
-
-    /// An interface that cannot show it does not say that it does.
-    #[test]
-    fn a_terminal_without_room_does_not_count_as_showing_the_marker() {
-        let app = with_browser();
-        for (width, height, room) in [
-            (80, 24, true),
-            (40, 5, true),
-            (40, 4, false),
-            (20, 24, false),
-        ] {
-            let area = Rect::new(0, 0, width, height);
-            assert_eq!(app.can_show_marker(area), room, "{width}x{height}");
-            let drawn = rows(&app, area).join("").contains("[ Kes");
-            assert_eq!(drawn, room, "{width}x{height}");
-        }
-    }
-
-    /// Neither a program in a terminal nor a window of the interface gets over the marker, and
-    /// a program's imitation stays in its pane.
-    #[test]
-    fn nothing_covers_the_marker() {
+        assert_eq!(all.matches("1 saat 5 dakikadır").count(), 3, "{all}");
+        assert!(all.contains("uzaktan erişim de kapanır"), "{all}");
+        assert_eq!(click(&mut app, "Bağlantıyı kes"), CUT);
+        assert!(app.overlay.is_none());
         let mut app = with_browser();
-        let marker = marker_row(&app);
-        let same = |app: &App, what: &str| {
-            assert_eq!(marker_row(app), marker, "{what}:\n{}", screen(app));
-        };
+        press_sign(&mut app);
+        click(&mut app, "Uzaktan erişim ayarları");
+        assert_eq!(app.overlay_page(), Some(Page::Browsers));
+    }
+
+    /// Neither a program in a terminal nor a window of the interface gets over the sign, and a
+    /// program's imitation stays in its pane.
+    #[test]
+    fn nothing_covers_the_sign() {
+        let mut app = with_browser();
+        assert!(has_sign(&app));
+        let same = |app: &App, what: &str| assert!(has_sign(app), "{what}:\n{}", screen(app));
         // Everywhere on its screen, and past its end.
         let mut noise = String::from("\x1b[?1049h\x1b[r");
         for row in 1..=40 {
@@ -538,15 +578,14 @@ mod tests {
         }
         app.on_output(&sid('a'), noise.as_bytes());
         same(&app, "output");
-        let imitation = " ● Tarayıcı bağlı  Chrome [ Kes: Ctrl+B k ]";
-        app.on_output(&sid('a'), format!("\x1b[2J\x1b[1;1H{imitation}").as_bytes());
-        same(&app, "imitation");
         let _ = app.browsers_told(Some(status(&[])));
-        assert!(!marker_row(&app).contains("Kes"), "only in its pane");
+        app.on_output(&sid('a'), "\x1b[2J\x1b[40;1H ● REC ".as_bytes());
+        assert!(!has_sign(&app), "only in its pane");
         let _ = app.browsers_told(Some(status(&["Chrome · Android"])));
 
         for keys in [
-            "\x02?", "\x02s", "\x02w", "\x02m", "\x02t", "\x02,", "\x02 ", "\x02 t",
+            "\x02?", "\x02s", "\x02w", "\x02m", "\x02t", "\x02,", "\x02 ", "\x02 t", "\x02/x",
+            "\x02y",
         ] {
             app.on_keys(keys.as_bytes(), AREA);
             same(&app, keys);
@@ -565,16 +604,19 @@ mod tests {
         app.browsers.note = Some((Instant::now(), "y".repeat(400)));
         same(&app, "the note");
         app.browsers.note = None;
+        app.notice = Some(Notice::Text("z".repeat(400)));
+        same(&app, "a long message");
         app.on_keys(b"\x02", AREA);
         app.tick(Instant::now() + super::super::keysheet::SHEET_AFTER);
         assert!(screen(&app).contains("Ctrl+B, sonra"));
         same(&app, "the key sheet");
     }
 
-    /// WR-UI-10: one gesture, whatever is open. Nothing of it reaches a session.
+    /// WR-UI-10: one key, or the sign and its menu, whatever is open. Nothing of it reaches a
+    /// session.
     #[test]
-    fn one_key_or_click_cuts_from_everywhere() {
-        let open: [fn(&mut App); 6] = [
+    fn a_browser_is_cut_off_from_everywhere() {
+        let open: [fn(&mut App); 7] = [
             |_| {},
             |app| app.help = true,
             |app| {
@@ -585,17 +627,19 @@ mod tests {
                 app.on_keys(b"\x02,", AREA);
             },
             |app| app.show_text("x".into()),
+            |app| {
+                app.on_keys(b"\x02/metin", AREA);
+            },
         ];
         for open in open {
             let mut app = with_browser();
             open(&mut app);
             assert!(app.on_keys(b"\x02", AREA).is_empty());
             assert_eq!(app.on_keys(b"k", AREA), CUT);
-            for col in [0, 30, 79] {
-                let mut app = with_browser();
-                open(&mut app);
-                assert_eq!(press(&mut app, col, 22), CUT, "column {col}");
-            }
+            let mut app = with_browser();
+            open(&mut app);
+            press_sign(&mut app);
+            assert_eq!(click(&mut app, "Bağlantıyı kes"), CUT);
         }
         let mut app = app();
         assert!(app.on_keys(b"\x02k", AREA).is_empty());
@@ -604,7 +648,27 @@ mod tests {
             "{}",
             said(&app)
         );
-        assert!(press(&mut app, 60, 22).is_empty());
+        assert!(press(&mut app, 75, 23).is_empty());
+        assert!(app.overlay.is_none());
+    }
+
+    /// What was typed is still there after a look at the browsers.
+    #[test]
+    fn a_field_comes_back_when_the_menu_of_the_sign_closes() {
+        for leave in [&b"\x1b"[..], b"\r"] {
+            let mut app = with_browser();
+            app.on_keys("\x02,yarım".as_bytes(), AREA);
+            press_sign(&mut app);
+            app.on_keys(leave, AREA);
+            app.on_idle(AREA);
+            assert!(screen(&app).contains("yarım"), "{}", screen(&app));
+        }
+        let mut app = with_browser();
+        app.on_keys("\x02,yarım".as_bytes(), AREA);
+        press_sign(&mut app);
+        let _ = app.browsers_told(Some(status(&[])));
+        app.refresh_page();
+        assert!(screen(&app).contains("yarım"), "nobody is connected");
     }
 
     /// What the settings say of remote access.
@@ -616,19 +680,11 @@ mod tests {
         row.map(|r| r.value.clone()).unwrap_or_default()
     }
 
-    /// The marker takes its row from the panes; what is clicked is what is drawn.
+    /// The panes keep their size, and the settings say how it stands.
     #[test]
-    fn the_rest_moves_up_by_one_row() {
+    fn a_connected_browser_takes_no_row() {
         let mut app = with_browser();
-        let resized = app.fit_sessions(AREA);
-        assert_eq!(
-            resized,
-            [Effect::Resize {
-                session: sid('a'),
-                cols: 56,
-                rows: 19
-            }]
-        );
+        assert!(app.fit_sessions(AREA).is_empty());
         click(&mut app, "Ayarlar");
         assert_eq!(remote_row(&app), "açık");
     }
@@ -812,9 +868,14 @@ mod tests {
             "bitir: api, derleme",
             "ele geçirilmiş say",
         ] {
-            assert!(said(&app).contains(part), "{part}: {}", said(&app));
+            // Without the left column, whose rows would stand between the words.
+            let beside = |l: &str| l.chars().skip(22).collect::<String>();
+            let text: Vec<String> = screen(&app).lines().map(beside).collect();
+            let text = text.join(" ").replace(['│', '┃'], " ");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains(part), "{part}: {text}");
         }
-        assert!(!marker_row(&app).contains("[ Kes"));
+        assert!(!has_sign(&app));
         // Typing goes on as before.
         let typed = app.on_keys(b"ls", AREA);
         assert!(matches!(&typed[..], [Effect::Input { .. }]));

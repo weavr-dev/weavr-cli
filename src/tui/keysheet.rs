@@ -13,7 +13,7 @@ use super::app::{App, Effect};
 use super::hits::{clip, contains, width};
 use super::keymap::{self, Group, ROWS};
 use super::keys::{KeyInput, MouseButton, TuiCommand};
-use super::overlay::{Action, Item, Key, decode, key_in, title, wrap};
+use super::overlay::{CLOSE, Key, decode, key_in, title, wrap};
 use super::theme::Theme;
 
 /// Whoever knows the key has pressed it by then and never sees the sheet.
@@ -203,8 +203,8 @@ impl App {
             return None;
         }
         let whole = area.width >= SHEET_WIDE;
-        // The status bar stays free, with or without the marker above it.
-        let bottom = self.window_area(area).bottom().min(area.bottom() - 1);
+        // The status bar stays free.
+        let bottom = area.bottom() - 1;
         let area = Rect {
             height: bottom - area.y,
             ..area
@@ -393,7 +393,7 @@ impl App {
         let page = if self.help_at.mouse { "2/2" } else { "1/2" };
         let block = Block::bordered()
             .title(title(&self.texts.get("tui.help_title"), theme))
-            .title(Line::from(format!(" {page} ")).right_aligned())
+            .title(Line::from(format!(" {page} {CLOSE}")).right_aligned())
             .border_style(theme.focus());
         frame.render_widget(Clear, help.outer);
         frame.render_widget(block.style(theme.raised()), help.outer);
@@ -514,36 +514,14 @@ impl App {
     pub(super) fn press_on_help(&mut self, windows: Rect, col: u16, row: u16) {
         let help = self.help_parts(windows);
         let (keys, text) = self.help_keys(&help);
-        if !contains(help.outer, col, row) {
+        let close = help.outer.right().saturating_sub(1 + width(CLOSE));
+        if !contains(help.outer, col, row) || row == help.outer.y && col >= close {
             self.help = false;
         } else if contains(keys, col, row)
             && let Some(key) = key_in(&text, col - keys.x)
         {
             self.help_key(key, windows);
         }
-    }
-}
-
-/// Puts the key that does the same behind the items of a menu. Most keys act on what is in use,
-/// so they are only right when the menu is about that, `here`.
-pub(super) fn add_keys(items: &mut [Item], here: bool) {
-    for item in items {
-        let command = match &item.action {
-            Action::NewTab => Some(TuiCommand::NewTab),
-            Action::NewWorkspace => Some(TuiCommand::NewWorkspace),
-            _ if !here => None,
-            Action::SplitSide(_) => Some(TuiCommand::SplitSideBySide),
-            Action::SplitStacked(_) => Some(TuiCommand::SplitStacked),
-            Action::RenameSession(_) => Some(TuiCommand::RenameTerminal),
-            Action::Do(command) => Some(*command),
-            Action::OpenShare(_) => Some(TuiCommand::ShareTerminal),
-            Action::ClosePane(_) => Some(TuiCommand::ClosePane),
-            Action::AskTerminate(_) => Some(TuiCommand::TerminatePane),
-            Action::RenameTab(_) => Some(TuiCommand::RenameTab),
-            Action::CloseTab(_) => Some(TuiCommand::CloseTab),
-            _ => None,
-        };
-        item.aside = command.and_then(keymap::shortcut).unwrap_or_default();
     }
 }
 
@@ -564,9 +542,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use std::collections::HashSet;
 
+    use super::super::overlay::{Action, Page};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use weavr_types::{Direction, Layout, SessionId, SplitDir};
+    use weavr_types::{Layout, SessionId, SplitDir};
 
     use super::super::hits::Target;
     use super::super::keymap::COMMANDS;
@@ -779,12 +758,13 @@ mod tests {
         press(&mut app, size, (30, 4));
         assert_ne!(app.focused_pane(), before);
         assert!(!app.prefix_armed());
-        // The button in the status bar still works.
+        // A button in the last row still works.
         let mut app = waited("en", size, SHEET_AFTER);
         let targets = app.targets(whole(size));
-        let help = targets.iter().find(|(_, t)| *t == Target::Help).unwrap().0;
-        press(&mut app, size, (help.x, help.y));
-        assert!(app.help);
+        let is = |(_, t): &&(Rect, Target)| *t == Target::Settings;
+        let button = targets.iter().find(is).unwrap().0;
+        press(&mut app, size, (button.x, button.y));
+        assert_eq!(app.page().map(|p| p.0), Some(Page::Settings));
     }
 
     #[test]
@@ -798,14 +778,14 @@ mod tests {
         }
         let text = rows(&app, size).join("\n");
         assert!(
-            text.contains("┌ Keys ─") && text.contains(" 1/2 ┐"),
+            text.contains("┌ Keys ─") && text.contains(" 1/2 [x]┐"),
             "{text}"
         );
         assert!(text.contains("Ctrl+B  send Ctrl+B"), "{text}");
         app.on_keys(b"\x1b[C", whole(size));
         let text = rows(&app, size).join("\n");
         assert!(
-            text.contains(" 2/2 ┐") && text.contains("Double click"),
+            text.contains(" 2/2 [x]┐") && text.contains("Double click"),
             "{text}"
         );
         app.on_keys(b" ", whole(size));
@@ -813,7 +793,7 @@ mod tests {
         app.overlay = None;
         app.on_keys(b"\x02?", whole(size));
         assert!(
-            rows(&app, size).concat().contains(" 1/2 ┐"),
+            rows(&app, size).concat().contains(" 1/2 [x]┐"),
             "from the start"
         );
         // What it teaches can be tried at once.
@@ -839,58 +819,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_menu_shows_a_shortcut_exactly_where_there_is_one() {
-        let size = (120, 35);
-        let mut app = app("en");
-        app.on_keys(b"\x02m", whole(size));
-        let Some(Overlay::Panel(menu)) = app.overlay.clone() else {
-            panic!("no menu")
-        };
-        let mut with_key = 0;
-        for (index, item) in menu.items.iter().enumerate() {
-            let command = COMMANDS
-                .iter()
-                .find(|c| format!("Ctrl+B {}", c.key) == item.aside);
-            let Some(command) = command else {
-                assert_eq!(item.aside, "", "{}", item.label);
-                continue;
-            };
-            with_key += 1;
-            let mut chosen = self::app("en");
-            chosen.on_keys(b"\x02m", whole(size));
-            let down = "\x1b[B".repeat(index) + "\r";
-            let by_menu = chosen.on_keys(down.as_bytes(), whole(size));
-            let mut typed = self::app("en");
-            let keys = [b"\x02", command.bytes].concat();
-            assert_eq!(by_menu, typed.on_keys(&keys, whole(size)), "{}", item.label);
-            assert_eq!(chosen.layout, typed.layout, "{}", item.label);
-        }
-        assert_eq!(with_key, 8, "{:?}", menu.items);
-        // The menu of a pane that is not in use: its key would act on another one.
-        app.overlay = None;
-        app.layout.move_focus(
-            Direction::Left,
-            weavr_types::Rect {
-                x: 0,
-                y: 0,
-                width: 92,
-                height: 30,
-            },
-        );
-        let other = app.pane_of(&sid('b')).unwrap().1;
-        let Overlay::Panel(menu) = app.pane_menu(other, (1, 1)) else {
-            panic!("no menu")
-        };
-        let close = menu
-            .items
-            .iter()
-            .find(|i| i.action == Action::ClosePane(other));
-        assert_eq!(close.unwrap().aside, "");
-        let tab = menu.items.iter().find(|i| i.action == Action::NewTab);
-        assert_eq!(tab.unwrap().aside, "Ctrl+B c");
     }
 
     #[test]

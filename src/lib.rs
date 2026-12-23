@@ -7,6 +7,7 @@ mod browsers;
 pub mod commands;
 mod help;
 mod inbox;
+mod language;
 mod login;
 mod mcp;
 pub mod messages;

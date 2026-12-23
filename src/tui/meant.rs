@@ -70,7 +70,11 @@ pub struct Meant {
     /// The last press that changed the window: when, where and on what.
     pressed: Option<(Instant, (u16, u16), String)>,
     entered: Option<Entered>,
+    /// The window is a field that came back by itself, from behind the sign's menu.
+    came_back: bool,
     now: Option<Instant>,
+    /// The input that is being handled opened a window nobody asked for.
+    unasked: bool,
 }
 
 /// What sends, shares, ends or removes something, or lets somebody in. Without a catch-all: whoever
@@ -90,6 +94,7 @@ fn does_harm(action: &Action) -> bool {
         | Action::CancelLogin
         | Action::Update(UpdateAsk::Install)
         | Action::Paste(_)
+        | Action::PasteLines(..)
         | Action::ClosePane(_)
         | Action::CloseTab(_)
         | Action::CloseEndedTabs
@@ -138,6 +143,8 @@ fn does_harm(action: &Action) -> bool {
         | Action::ContinueAll
         | Action::ChooseToContinue
         | Action::RenameTab(_)
+        | Action::MoveTab(..)
+        | Action::MoveWorkspace(..)
         | Action::ShowSession(_)
         | Action::RenameSession(_)
         | Action::DescribeSession(_)
@@ -280,6 +287,17 @@ impl App {
         recent.then_some(&turned.same)
     }
 
+    /// This input opened a window the person did not ask for, as a paste does. Like one that came
+    /// by itself it takes no press for a moment.
+    pub(super) fn comes_unasked(&mut self) {
+        let turned = |at| Turned {
+            at,
+            same: Seen::default(),
+        };
+        self.meant.turned = self.meant.now.map(turned);
+        self.meant.unasked = true;
+    }
+
     /// What is at `at`: a button by its name, or beside all of them, in or out of the window.
     fn part_at(&self, area: Rect, (col, row): (u16, u16)) -> String {
         let window = &self.meant.seen.window;
@@ -311,6 +329,16 @@ impl App {
                 .is_some_and(|o| o.does_harm())
         };
         spots.any(|s| contains(s.place, col, row)) && !harm()
+    }
+
+    /// The window went by itself and there is a field again that was behind it.
+    pub(super) fn field_came_back(&mut self) {
+        self.meant.came_back = true;
+    }
+
+    /// A press that is always meant: it is on what nothing covers.
+    pub(super) fn press_on_top(&mut self, area: Rect, at: (u16, u16)) {
+        self.meant.hit = self.part_at(area, at);
     }
 
     /// Whether a press does anything; asked before each.
@@ -345,14 +373,16 @@ impl App {
             // Whoever clicks does not hold a key.
             self.meant.entered = None;
         }
+        let unasked = std::mem::take(&mut self.meant.unasked);
         let seen = self.seen(area);
         if seen == self.meant.seen {
             return;
         }
         let old = std::mem::replace(&mut self.meant.seen, seen);
-        if old.window != self.meant.seen.window {
+        if old.window != self.meant.seen.window && !unasked {
             // Whoever went on to another one is not surprised by it.
             self.meant.turned = None;
+            self.meant.came_back = false;
         }
         if let (Some(at), Some(now)) = (press, self.meant.now) {
             let hit = std::mem::take(&mut self.meant.hit);
@@ -373,7 +403,10 @@ impl App {
         }
         let same = |same: &Seen| same.keys.contains(&(key, format!("{outcome:?}")));
         let turned = self.just_turned();
-        if open.chooses(key) && turned.is_some_and(|t| harm || !same(t)) {
+        // These keys were for the menu that was there a moment ago. What is typed goes on.
+        let came = self.meant.came_back && turned.is_some();
+        let ends = came && matches!(key, Key::Enter | Key::Esc);
+        if ends || open.chooses(key) && turned.is_some_and(|t| harm || !same(t)) {
             if let (Key::Enter, Some(at)) = (key, self.meant.now) {
                 let (home, dropped) = (String::new(), true);
                 self.meant.entered = Some(Entered { at, home, dropped });

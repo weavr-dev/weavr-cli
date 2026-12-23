@@ -13,11 +13,12 @@ use weavr_types::{PaneId, SessionId};
 use super::field::Field;
 use super::folders::{Completion, Inside, Kind, Picker, Row};
 use super::form::Form;
-use super::hits::{clip, contains, width};
+use super::hits::{contains, width};
 use super::keys::{KeyInput, TuiCommand};
 use super::launch::{Launcher, What, Where};
 use super::meant::Spot;
 use super::palette::Palette;
+use super::pasting::Pasted;
 use super::questions::Decision;
 use super::sharing::Choice;
 use super::theme::Theme;
@@ -27,6 +28,8 @@ use crate::team::{ShownTeam, TeamShare};
 /// Widest a centred window gets, border included.
 const MAX_WIDTH: u16 = 72;
 const MIN_WIDTH: u16 = 44;
+/// Closes a window; the same sign as a pane has.
+pub(super) const CLOSE: &str = "[x]";
 /// Rows of the list under the folder field.
 const LIST_ROWS: u16 = 14;
 
@@ -57,6 +60,7 @@ impl Key {
             Key::Enter => b"\r",
             Key::Esc => b"\x1b",
             Key::Tab => b"\t",
+            Key::Down => b"\x1b[B",
             Key::Char(' ') => b" ",
             _ => b"",
         }
@@ -158,6 +162,8 @@ pub enum Page {
     /// Remote access for the person's own browsers, and pairing one.
     Browsers,
     PairBrowser,
+    /// The menu of the sign that a browser is connected.
+    Connected,
 }
 
 /// What a chosen menu item does.
@@ -222,6 +228,8 @@ pub enum Action {
     },
     ForgetBrowser(String),
     Paste(SessionId),
+    /// Pastes this text, which has line breaks; asked before.
+    PasteLines(SessionId, Pasted),
     /// Asks before ending the tab's sessions; then ends these and closes the tab.
     AskTerminateTab(usize),
     TerminateTab(usize, Vec<SessionId>),
@@ -244,6 +252,9 @@ pub enum Action {
     NoneContinues,
     RenameTab(usize),
     CloseTab(usize),
+    /// Puts the tab at the first place at the second.
+    MoveTab(usize, usize),
+    MoveWorkspace(PathBuf, usize),
     ShowSession(SessionId),
     RenameSession(SessionId),
     /// Says what the session is for (`session-5`).
@@ -311,8 +322,6 @@ pub struct Item {
     pub action: Action,
     /// The current choice, for example the open workspace.
     pub marked: bool,
-    /// The key that does the same, on the right.
-    pub aside: String,
     /// A line above it sets it apart.
     pub rule: bool,
 }
@@ -323,7 +332,6 @@ impl Item {
             label,
             action,
             marked: false,
-            aside: String::new(),
             rule: false,
         }
     }
@@ -492,18 +500,15 @@ impl Panel {
         let widest = self
             .items
             .iter()
-            .map(|i| {
-                let aside = width(&i.aside);
-                width(&i.label) + 3 + if aside > 0 { aside + 2 } else { 0 }
-            })
+            .map(|i| width(&i.label) + 3)
             .chain([width(&self.title) + 2])
             .max()
             .unwrap_or(0);
-        let wanted = if self.at.is_some() {
-            widest + 2
-        } else {
-            let text = self.lines.iter().map(|l| width(l)).max().unwrap_or(0);
-            (widest.max(text + 2) + 2).clamp(MIN_WIDTH, MAX_WIDTH)
+        let text = self.lines.iter().map(|l| width(l) + 2).max().unwrap_or(0);
+        let wanted = widest.max(text) + 2;
+        let wanted = match self.at {
+            Some(_) => wanted.min(MAX_WIDTH.max(widest + 2)),
+            None => wanted.clamp(MIN_WIDTH, MAX_WIDTH),
         };
         let outer_width = wanted.min(area.width);
         let inner_width = outer_width.saturating_sub(2);
@@ -551,7 +556,7 @@ impl Panel {
         let furthest = lines.len() - page.min(lines.len());
         let scroll = self.scroll.min(furthest);
         if furthest > 0 {
-            let more = format!("↑ {scroll}  ↓ {}  PgUp/PgDn", furthest - scroll);
+            let more = format!("↑ {scroll}  ↓ {}", furthest - scroll);
             lines = lines.into_iter().skip(scroll).take(page).collect();
             lines.push(more);
         }
@@ -646,6 +651,11 @@ impl Input {
         self.field.insert(text);
         self.error = None;
         self.changed();
+    }
+
+    /// Whether something was typed that must not be lost.
+    pub(super) fn is_changed(&self) -> bool {
+        self.value() != self.began
     }
 
     /// Gives the field a list of folders under it; `looking` is shown until it arrives.
@@ -811,16 +821,25 @@ impl Overlay {
         }
     }
 
-    /// The catalog key of what its keys do.
-    pub fn keys(&self) -> &'static str {
+    /// The frame of a window; a menu and a field have no `[x]`: a click beside them or a button
+    /// does it.
+    fn frame(&self, area: Rect) -> Option<Rect> {
         match self {
-            Overlay::Panel(_) => "tui.keys.panel",
-            Overlay::Input(_) => "tui.keys.input",
-            Overlay::Palette(_) => "tui.keys.commands",
-            Overlay::Launcher(_) => "tui.keys.panel",
-            Overlay::Form(form) if form.careful => "tui.keys.careful",
-            Overlay::Form(_) => "tui.keys.form",
+            Overlay::Panel(panel) if panel.at.is_none() => Some(panel.rects(area).outer),
+            Overlay::Panel(_) | Overlay::Input(_) => None,
+            Overlay::Palette(palette) => Some(palette.outer(area)),
+            Overlay::Launcher(launcher) => Some(launcher.outer(area)),
+            Overlay::Form(form) => Some(form.outer(area)),
         }
+    }
+
+    /// Where the window's `[x]` is, and whether its title reaches there.
+    fn close_button(&self, area: Rect) -> Option<(Rect, bool)> {
+        let outer = self.frame(area)?;
+        let wide = width(CLOSE);
+        let x = outer.right().checked_sub(1 + wide)?;
+        let long = outer.x + 3 + width(self.title()) > x;
+        (x > outer.x + 4).then(|| (Rect::new(x, outer.y, wide, 1), long))
     }
 
     pub fn key(&mut self, key: Key, area: Rect) -> Outcome {
@@ -882,6 +901,10 @@ impl Overlay {
     }
 
     pub fn click(&mut self, area: Rect, col: u16, row: u16) -> Outcome {
+        let close = self.close_button(area);
+        if close.is_some_and(|(r, _)| contains(r, col, row)) {
+            return Outcome::Close;
+        }
         match self {
             Overlay::Panel(panel) => {
                 let rects = panel.rects(area);
@@ -907,7 +930,7 @@ impl Overlay {
                 hit.map_or(Outcome::Stay, |(_, i)| input.click_row(*i))
             }
             // A click beside it must not throw away what was typed.
-            Overlay::Input(input) if input.value() != input.began => Outcome::Stay,
+            Overlay::Input(input) if input.is_changed() => Outcome::Stay,
             Overlay::Input(_) => Outcome::Close,
             Overlay::Palette(palette) => palette.click(area, col, row),
             Overlay::Launcher(launcher) => launcher.click(area, col, row),
@@ -916,6 +939,17 @@ impl Overlay {
     }
 
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+        self.render_window(frame, area, theme);
+        if let Some((rect, long)) = self.close_button(area) {
+            if long {
+                let cut = Rect::new(rect.x - 2, rect.y, 2, 1);
+                frame.render_widget(Paragraph::new("… "), cut);
+            }
+            frame.render_widget(Paragraph::new(CLOSE).style(theme.accent()), rect);
+        }
+    }
+
+    fn render_window(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         match self {
             Overlay::Palette(palette) => palette.render(frame, area, theme),
             Overlay::Launcher(launcher) => launcher.render(frame, area, theme),
@@ -938,15 +972,7 @@ impl Overlay {
                 for (rect, index) in rects.items {
                     let item = &panel.items[index];
                     let mark = if item.marked { '•' } else { ' ' };
-                    let mut label = format!("{mark}{}", item.label);
-                    if !item.aside.is_empty() {
-                        let aside = width(&item.aside) + 1;
-                        let room = rect.width.saturating_sub(aside + 1);
-                        label = clip(&label, room);
-                        let gap = room.saturating_sub(width(&label));
-                        label += &" ".repeat(usize::from(gap));
-                        label += &item.aside;
-                    }
+                    let label = format!("{mark}{}", item.label);
                     draw_row(frame, rect, &label, index == panel.selected, theme);
                 }
             }
@@ -1038,7 +1064,7 @@ mod tests {
         };
         let first = shown(&overlay);
         assert_eq!(first[0], "satır 1");
-        assert!(first.last().unwrap().contains("PgDn"), "says there is more");
+        assert!(first.last().unwrap().contains("↓ "), "says there is more");
         overlay.wheel(AREA, false);
         assert_eq!(shown(&overlay)[0], "satır 4");
         for _ in 0..9 {

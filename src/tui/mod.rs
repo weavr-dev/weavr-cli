@@ -19,14 +19,17 @@ pub mod keys;
 pub mod keysheet;
 pub mod launch;
 pub mod links;
-pub(crate) mod marker;
+#[cfg(test)]
+mod look;
 mod meant;
+mod moving;
 pub mod names;
 pub mod overlay;
 mod page;
 pub mod palette;
 pub mod pane_widget;
 pub mod panels;
+mod pasting;
 mod preferences;
 pub mod questions;
 pub mod shares;
@@ -66,6 +69,7 @@ use crate::ipc::{
     self, AttachEvent, AttachWriter, Connection, QuestionView, RemoteStatus, Request, Response,
     SessionView,
 };
+use crate::language;
 use crate::login;
 use crate::messages::Messages;
 use crate::paths::StatePaths;
@@ -90,9 +94,10 @@ const CONTINUES: u32 = 4;
 const TICK: Duration = Duration::from_millis(250);
 /// While keys or output wait, they are taken in first; a frame is put off at most this long.
 const DRAW_WITHIN: Duration = Duration::from_millis(33);
-/// Mouse reports for presses, releases and drags, in the SGR encoding (session-3 F-1).
-const MOUSE_ON: &[u8] = b"\x1b[?1002h\x1b[?1006h";
-const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1002l";
+/// Mouse reports for presses, releases and drags, in the SGR encoding (session-3 F-1), and
+/// markers around what is pasted. `RawTerminal` turns them off too, whichever way it ends.
+const REPORTS_ON: &[u8] = b"\x1b[?1002h\x1b[?1006h\x1b[?2004h";
+const REPORTS_OFF: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1002l";
 
 type Events = mpsc::Sender<(SessionId, Option<AttachEvent>)>;
 
@@ -151,10 +156,17 @@ pub(crate) async fn run(
         return Ok(());
     }
 
+    let mut settings = Settings::load(paths);
+    let asked = std::env::var("WEAVR_LANG").ok();
+    let system = language::of_the_system;
+    let first = language::at_first_start(asked.as_deref(), &mut settings, paths, system);
+    let first = first.map(Messages::for_language);
+    let m = first.as_ref().unwrap_or(m);
+
     let stored = Stored::new(revision, &layout);
     let mut app = App::new(path, *layout, lost);
     app.speak(m.clone());
-    app.settings = Settings::load(paths);
+    app.settings = settings;
     app.greet();
     app.colours = theme::Colours::of(cfg!(windows), |name| std::env::var(name).ok());
     app.colour();
@@ -181,12 +193,12 @@ pub(crate) async fn run(
     let result = {
         let _raw = RawTerminal::enter().map_err(|e| unexpected(m, e))?;
         let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen);
-        mouse(MOUSE_ON);
+        tell_terminal(REPORTS_ON);
         if app.asks_background() {
-            mouse(keys::ASK_BACKGROUND);
+            tell_terminal(keys::ASK_BACKGROUND);
         }
         let result = event_loop(&mut app, &mut service, events, reports).await;
-        mouse(MOUSE_OFF);
+        tell_terminal(REPORTS_OFF);
         let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
         result
     };
@@ -254,8 +266,8 @@ fn ring() {
     let _ = out.flush();
 }
 
-/// Switches mouse reporting in the user's terminal on or off.
-fn mouse(sequence: &[u8]) {
+/// Sends the user's terminal an escape sequence that draws nothing.
+fn tell_terminal(sequence: &[u8]) {
     use std::io::Write;
     let mut out = std::io::stdout();
     let _ = out.write_all(sequence);
@@ -344,7 +356,10 @@ async fn event_loop(
                 let Some((at, bytes)) = pressed else { return Ok(()) };
                 app.on_keys_at(&bytes, area, at)
             }
-            () = escape_due(app), if app.escape_due().is_some() => app.on_idle(area),
+            // Not while keys wait: they may be the rest of it.
+            () = escape_due(app), if app.escape_due().is_some() && keys.is_empty() => {
+                app.on_idle(area)
+            }
             Some(report) = reports.recv() => {
                 service.on_report(app, report).await;
                 Vec::new()
@@ -1180,6 +1195,7 @@ impl Service<'_> {
                         .unwrap_or(0),
                     path: w.path,
                     title: w.title,
+                    place: w.place,
                 })
                 .collect();
             listed.extend(tree::unlisted(&app.elsewhere, &listed));
@@ -1352,7 +1368,7 @@ impl Service<'_> {
                     }
                 }
                 Effect::SaveLayout => kept = self.save_said(app).await?,
-                Effect::AskBackground => mouse(keys::ASK_BACKGROUND),
+                Effect::AskBackground => tell_terminal(keys::ASK_BACKGROUND),
                 Effect::Attach { session, alias } => self.attach(app, &session, &alias).await,
                 Effect::OpenWorkspace { path } => {
                     self.save(app).await?;
@@ -1399,6 +1415,15 @@ impl Service<'_> {
                         self.refresh(app).await;
                     }
                 }
+                Effect::OrderWorkspaces { paths } => {
+                    // Shown already; the list as it is kept tells what became of it.
+                    let request = Request::OrderWorkspaces { paths };
+                    if self.ask(app, request).await?.is_none() {
+                        // Or every step of the mouse would ask again.
+                        app.let_go();
+                        self.refresh(app).await;
+                    }
+                }
                 Effect::ForgetWorkspace { path } => {
                     let open = app.is_open(&path);
                     if self
@@ -1418,8 +1443,8 @@ impl Service<'_> {
                     let text = tokio::task::spawn_blocking(clipboard::paste).await;
                     if let Ok(Ok(text)) = text
                         && !text.is_empty()
+                        && let Some(bytes) = app.paste(&session, &text)
                     {
-                        let bytes = app.paste(&session, &text);
                         self.send(&session, &bytes).await;
                     }
                 }

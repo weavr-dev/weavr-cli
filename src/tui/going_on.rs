@@ -306,7 +306,7 @@ mod tests {
         let shown = screen(&app, (100, 24));
         assert!(shown[2].contains(LINE), "{shown:#?}");
         assert!(
-            shown[22].contains(" Stopped with Weavr  [Continue] Enter "),
+            shown[22].contains(" Stopped with Weavr  [Continue] [Start again] "),
             "{}",
             shown[22]
         );
@@ -360,10 +360,7 @@ mod tests {
         let app = app(&TWO);
         let shown = screen(&app, (48, 20));
         assert!(shown.concat().contains("[Continue all] × "), "{shown:#?}");
-        assert!(
-            shown[1].contains(" agent-0 — ended ━"),
-            "no code: {shown:#?}"
-        );
+        assert!(shown[1].contains(" ended ━"), "no code: {shown:#?}");
         let shown = screen(&app, (30, 10));
         assert!(shown.concat().contains(" [Continue all] × "), "{shown:#?}");
         for size in [(1, 1), (18, 5), (30, 4), (40, 16)] {

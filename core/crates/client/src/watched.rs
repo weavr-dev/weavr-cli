@@ -53,6 +53,9 @@ pub struct QuestionView {
     /// While it is being answered: it waits for the agent, or for its owner to stop typing.
     pub queued: bool,
     pub stage: Option<Stage>,
+    /// While it is `queued`: what for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<QuestionWait>,
     /// While it waits to be accepted: how it would be answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub way: Option<QuestionWay>,
@@ -72,6 +75,43 @@ pub enum QuestionWay {
     /// also right for a way that a surface was built too early to know.
     #[serde(other)]
     Yourself,
+}
+
+/// What an accepted question waits for before it can be typed into the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionWait {
+    /// The agent works on something else.
+    Busy,
+    /// The agent asks its owner something.
+    NeedsOwner,
+    /// Text its owner has not sent is in the input row.
+    Typing,
+    /// The agent has another teammate's question.
+    OtherQuestion,
+    /// The agent's input row is not on its screen. After a while the question goes back to its
+    /// owner.
+    Unseen,
+    /// The relay cannot be asked whether the grant still stands.
+    Unverified,
+    /// A surface was built too early to know what for.
+    #[serde(other)]
+    Unknown,
+}
+
+impl QuestionWait {
+    /// Its name in messages and catalogs.
+    pub fn code(self) -> &'static str {
+        match self {
+            QuestionWait::Busy => "busy",
+            QuestionWait::NeedsOwner => "needs_owner",
+            QuestionWait::Typing => "typing",
+            QuestionWait::OtherQuestion => "other_question",
+            QuestionWait::Unseen => "unseen",
+            QuestionWait::Unverified => "unverified",
+            QuestionWait::Unknown => "unknown",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -104,7 +144,13 @@ mod tests {
         });
         let view: QuestionView = serde_json::from_value(question.clone()).unwrap();
         assert_eq!(view.way, Some(QuestionWay::Live));
+        assert_eq!(view.waits_for, None);
         assert_eq!(json!(view), question);
+        let mut queued = question;
+        queued["waits_for"] = json!("needs_owner");
+        let view: QuestionView = serde_json::from_value(queued.clone()).unwrap();
+        assert_eq!(view.waits_for, Some(QuestionWait::NeedsOwner));
+        assert_eq!(json!(view), queued);
     }
 
     /// One unknown word must not make a whole reply unreadable, which looks like a lost service.
@@ -115,6 +161,18 @@ mod tests {
         assert_eq!(way, QuestionWay::Yourself);
         let stage: Stage = serde_json::from_value(read("dreaming")).unwrap();
         assert_eq!(stage, Stage::Working);
+        let wait: QuestionWait = serde_json::from_value(read("full_moon")).unwrap();
+        assert_eq!(wait, QuestionWait::Unknown);
+        for wait in [
+            QuestionWait::Busy,
+            QuestionWait::NeedsOwner,
+            QuestionWait::Typing,
+            QuestionWait::OtherQuestion,
+            QuestionWait::Unseen,
+            QuestionWait::Unverified,
+        ] {
+            assert_eq!(json!(wait), json!(wait.code()));
+        }
         let kind: Kind = serde_json::from_value(read("robot")).unwrap();
         assert_eq!(kind, Kind::Task);
         for way in [QuestionWay::Live, QuestionWay::None, QuestionWay::Yourself] {

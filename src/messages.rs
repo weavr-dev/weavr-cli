@@ -23,7 +23,8 @@ fn parse(source: &str) -> BTreeMap<String, String> {
 }
 
 impl Messages {
-    /// The language of `WEAVR_LANG`, or else the one chosen in the settings.
+    /// The language of `WEAVR_LANG`, or else the one in the settings: chosen there, or found
+    /// when the interface was first opened (`language`).
     pub fn load() -> Messages {
         let chosen = || Settings::load(&StatePaths::resolve().ok()?).language;
         let lang = std::env::var("WEAVR_LANG")

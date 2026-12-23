@@ -282,20 +282,10 @@ impl App {
         let most = if area.height < LOW { 1 } else { MOST };
         let mut y = panes.y + 1;
         let mut shown = Vec::new();
-        let next = self.next_wanting();
         for (index, toast) in self.toasts.list.iter().take(most).enumerate() {
-            let mut text = toast.text.clone();
-            // The key is named only while it leads there.
-            let leads = match &toast.opens {
-                Some(Opens::New(new)) => new.first().map(|(id, _)| id),
-                _ => toast.about.as_ref().filter(|_| toast.mark.is_some()),
-            };
-            if leads.is_some() && leads == next.as_ref() {
-                text.push_str(" · Ctrl+B g");
-            }
             let sign = toast.mark.map_or(0, |_| 2);
             let room = panes.width - 2;
-            let text = clip(&text, room.saturating_sub(sign + 1 + width(CROSS)));
+            let text = clip(&toast.text, room.saturating_sub(sign + 1 + width(CROSS)));
             let wide = width(&text) + sign + 1 + width(CROSS);
             let x = panes.right() - 1 - wide;
             let mut row = Rect::new(x, y, wide, 1);
@@ -410,24 +400,6 @@ impl App {
         }
     }
 
-    /// What the status bar says of the other terminals: how many need you, or else how many
-    /// have finished.
-    pub(super) fn wanting_text(&self) -> Option<String> {
-        let all = self.terminals();
-        let here = self.terminal_in_focus();
-        let count = |mark| {
-            let others = all.iter().filter(|t| Some(&t.id) != here);
-            others.filter(|t| t.mark == Some(mark)).count()
-        };
-        let (key, count) = match (count(Mark::Waiting), count(Mark::Done)) {
-            (0, 0) => return None,
-            (0, finished) => ("tui.status.finished", finished),
-            (1, _) => ("tui.status.needs_one", 1),
-            (n, _) => ("tui.status.needs", n),
-        };
-        Some(self.texts.fmt(key, &[("count", &count.to_string())]))
-    }
-
     /// The most pressing sign of a tab with an agent in it, or a space for one; also that a
     /// program in it ended with an error, or that all of them ended.
     pub(super) fn tab_sign(&self, index: usize) -> Option<(char, Option<Mark>)> {
@@ -479,6 +451,7 @@ mod tests {
             path: path.into(),
             title: None,
             running: 1,
+            place: None,
         };
         app.set_workspaces(vec![workspace(HERE), workspace(THERE)]);
         app
@@ -545,10 +518,7 @@ mod tests {
         assert_eq!(stages(&mut app, [Tool, Idle, Tool], now), 0);
         assert_eq!(texts(&app), ["tests finished"]);
         let screen = rows(&app, (80, 24));
-        assert!(
-            screen[2].contains(" ✓ tests finished · Ctrl+B g × ┃"),
-            "{screen:#?}"
-        );
+        assert!(screen[2].contains(" ✓ tests finished × ┃"), "{screen:#?}");
         // The one in front is seen: only the bell.
         assert_eq!(stages(&mut app, [Idle, Idle, Tool], now), 1);
         assert_eq!(texts(&app).len(), 1);
@@ -559,14 +529,8 @@ mod tests {
             texts(&app),
             ["cart needs you · shop-web", "tests needs you"]
         );
-        // Only the one the key leads to names it.
         let screen = rows(&app, (80, 24));
-        assert!(!screen[2].contains("Ctrl+B g"), "{}", screen[2]);
-        assert!(
-            screen[3].contains("tests needs you · Ctrl+B g"),
-            "{}",
-            screen[3]
-        );
+        assert!(screen[3].contains("tests needs you ×"), "{}", screen[3]);
     }
 
     /// `ids` run in this folder; started elsewhere while a line is begun here.
@@ -604,7 +568,7 @@ mod tests {
             };
             assert_eq!(texts(&app), [one]);
             let screen = rows(&app, (80, 24));
-            let line = format!(" {one} · Ctrl+B g × ┃");
+            let line = format!(" {one} × ┃");
             assert!(screen[2].contains(&line), "{screen:#?}");
             // It takes no key.
             let effects = app.on_keys(b"x", AREA);
@@ -629,7 +593,7 @@ mod tests {
             };
             assert_eq!(texts(&app), [three]);
             let screen = rows(&app, (80, 24));
-            let line = format!(" {three} · Ctrl+B g × ┃");
+            let line = format!(" {three} × ┃");
             assert!(screen[2].contains(&line), "{screen:#?}");
 
             // A click shows the first, and the others are still told.
@@ -762,27 +726,6 @@ mod tests {
         }
     }
 
-    /// A question does not keep the need of an own agent from the status bar.
-    #[test]
-    fn a_question_and_a_waiting_agent_are_both_told_where_there_is_room() {
-        let mut app = app();
-        let now = Instant::now();
-        stages(&mut app, [Idle, Idle, Waiting], now);
-        let asked = serde_json::json!([{
-            "request_id": "r1", "from": "elif", "from_device": "elif-pc", "alias": "api",
-            "session_id": sid('a').to_string(), "question": "Which port?", "status": "delivered",
-        }]);
-        app.questions.update(&questions_in(&asked), now);
-        let bar = |cols| rows(&app, (cols, 35)).pop().unwrap();
-        let both = ["1 question waits: Ctrl+B q", "1 needs you: Ctrl+B g"];
-        assert!(both.iter().all(|t| bar(140).contains(t)), "{}", bar(140));
-        assert!(
-            bar(80).contains(both[0]) && !bar(80).contains(both[1]),
-            "{}",
-            bar(80)
-        );
-    }
-
     #[test]
     fn the_key_goes_to_those_that_wait_then_to_the_finished_and_around() {
         let mut app = app();
@@ -790,15 +733,10 @@ mod tests {
         app.on_keys(b"\x02g", AREA);
         assert!(rows(&app, (120, 35))[34].contains("Nothing needs you."));
         stages(&mut app, [Tool, Tool, Tool], now);
-        assert_eq!(app.wanting_text(), None);
         stages(&mut app, [Tool, Idle, Waiting], now);
-        assert_eq!(app.wanting_text().unwrap(), "1 needs you: Ctrl+B g");
         let there = Effect::OpenWorkspace { path: THERE.into() };
         assert_eq!(app.on_keys(b"\x02g", AREA), [there]);
         stages(&mut app, [Waiting, Idle, Tool], now);
-        assert_eq!(app.wanting_text().unwrap(), "1 finished: Ctrl+B g");
-        let bar = |app: &App, cols| rows(app, (cols, 24)).pop().unwrap();
-        assert!(bar(&app, 80).starts_with(" 2 running · 1 finished: Ctrl+B g  "));
         app.on_keys(b"\x02g", AREA);
         assert_eq!(app.layout.active_tab, 1);
         app.on_keys(b"\x02g", AREA);
@@ -817,12 +755,12 @@ mod tests {
                 .map(|(r, _)| *r)
                 .collect::<Vec<_>>()
         };
-        assert!(top(&app).contains("2 tests … "), "{}", top(&app));
+        assert!(top(&app).contains("tests          …│"), "{}", top(&app));
         let before = places(&app);
         stages(&mut app, [Tool, Idle, Tool], now);
-        assert!(top(&app).contains("2 tests ✓ "), "{}", top(&app));
+        assert!(top(&app).contains("tests          ✓│"), "{}", top(&app));
         app.agents.looked_at(sid('b').as_str());
-        assert!(top(&app).contains("2 tests   "), "{}", top(&app));
+        assert!(top(&app).contains("tests           │"), "{}", top(&app));
         assert_eq!(places(&app), before);
     }
 

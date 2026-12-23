@@ -192,6 +192,10 @@ impl Form {
         row.list.is_some() && !self.careful && !arrow
     }
 
+    pub(super) fn outer(&self, area: Rect) -> Rect {
+        self.places(area).outer
+    }
+
     pub fn wheel(&mut self, up: bool) {
         self.step(!up);
     }
@@ -225,9 +229,6 @@ impl Form {
     }
 
     fn places(&self, area: Rect) -> Places {
-        // The last row says what the keys do; a long window leaves it in sight.
-        let height = area.height.saturating_sub(u16::from(area.height > 6));
-        let area = Rect { height, ..area };
         let wide = WIDTH.min(area.width);
         let inner = wide.saturating_sub(2);
         let written = |text: &str, sign: bool| {
@@ -279,7 +280,7 @@ impl Form {
         let shown_text = if furthest > 0 { room } else { said.len() };
         let scroll = self.scroll.min(furthest);
         if furthest > 0 && room > 0 {
-            let more = format!("↑ {scroll}  ↓ {}  PgUp/PgDn", furthest - scroll);
+            let more = format!("↑ {scroll}  ↓ {}", furthest - scroll);
             said = said.into_iter().skip(scroll).take(room - 1).collect();
             said.push((more, false));
         }
@@ -578,7 +579,7 @@ mod tests {
         }
         let small = Rect::new(0, 0, 60, 11);
         let mut form = form(true);
-        assert!(drawn(&form, small).concat().contains("PgUp/PgDn"));
+        assert!(drawn(&form, small).concat().contains("↑ 0  ↓ "));
         form.key(Key::PageDown, small);
         assert!(form.scroll > 0);
     }

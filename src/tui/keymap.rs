@@ -121,6 +121,22 @@ pub const COMMANDS: &[Command] = &[
     command(Do::PreviousTab, (b"p", "p"), "previous_tab", Tabs, Nothing),
     command(Do::RenameTab, (b",", ","), "rename_tab", Tabs, Pane),
     command(Do::CloseTab, (b"&", "&"), "close_tab", Tabs, Pane),
+    command(Do::MoveTabLeft, (b"<", "<"), "move_tab_left", Tabs, Pane),
+    command(Do::MoveTabRight, (b">", ">"), "move_tab_right", Tabs, Pane),
+    command(
+        Do::MoveWorkspaceUp,
+        (b"{", "{"),
+        "move_workspace_up",
+        Go,
+        Nothing,
+    ),
+    command(
+        Do::MoveWorkspaceDown,
+        (b"}", "}"),
+        "move_workspace_down",
+        Go,
+        Nothing,
+    ),
     command(Do::Focus(Left), (b"\x1b[D", "←"), "focus_left", Panes, Pane),
     command(
         Do::Focus(Right),
@@ -229,12 +245,18 @@ pub const ROWS: &[Row] = &[
     row(Panes, &[Do::Menu], "menu"),
     fixed(Tabs, "1-9", "to_tab"),
     row(Tabs, &[Do::NextTab, Do::PreviousTab], "switch"),
+    row(Tabs, &[Do::MoveTabLeft, Do::MoveTabRight], "move_tab"),
     row(Tabs, &[Do::RenameTab], "rename_tab"),
     row(Tabs, &[Do::CloseTab], "close_tab"),
     row(Go, &[Do::Attention], "attention"),
     row(Go, &[Do::Agents], "agents"),
     row(Go, &[Do::Workspaces], "workspaces"),
     row(Go, &[Do::NewWorkspace], "new_workspace"),
+    row(
+        Go,
+        &[Do::MoveWorkspaceUp, Do::MoveWorkspaceDown],
+        "move_workspace",
+    ),
     row(Go, &[Do::Column], "column"),
     row(Team, &[Do::Question], "question"),
     row(Team, &[Do::ShareTerminal], "share"),
@@ -262,12 +284,6 @@ pub fn command_for(bytes: &[u8]) -> Option<TuiCommand> {
     }
     let found = COMMANDS.iter().find(|c| c.bytes == bytes);
     found.map(|c| c.id)
-}
-
-/// How to press `command`: `Ctrl+B x`.
-pub fn shortcut(command: TuiCommand) -> Option<String> {
-    let found = COMMANDS.iter().find(|c| c.id == command)?;
-    Some(format!("Ctrl+B {}", found.key))
 }
 
 #[cfg(test)]
@@ -328,6 +344,10 @@ mod tests {
             | Do::Menu
             | Do::RenameTab
             | Do::CloseTab
+            | Do::MoveTabLeft
+            | Do::MoveTabRight
+            | Do::MoveWorkspaceUp
+            | Do::MoveWorkspaceDown
             | Do::Team
             | Do::Settings
             | Do::Question
@@ -337,7 +357,7 @@ mod tests {
             | Do::ShareTerminal
             | Do::NewWorkspace => 1,
         };
-        let kinds = 27 + 2;
+        let kinds = 31 + 2;
         let found: HashSet<_> = COMMANDS
             .iter()
             .map(|c| std::mem::discriminant(&c.id))

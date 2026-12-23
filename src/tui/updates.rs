@@ -273,12 +273,7 @@ mod tests {
         assert_eq!(value, "0.2.0+bbbbbbb is ready");
         assert!(about.contains("restart"), "{about}");
         app.overlay = None;
-        assert!(
-            app.status_bar(AREA)
-                .left
-                .1
-                .contains("A new version is ready")
-        );
+        assert!(app.status_bar(AREA).left.1.contains("↑ New version ready"));
     }
 
     #[test]

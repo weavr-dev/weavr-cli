@@ -30,6 +30,10 @@ pub enum TuiCommand {
     Menu,
     RenameTab,
     CloseTab,
+    MoveTabLeft,
+    MoveTabRight,
+    MoveWorkspaceUp,
+    MoveWorkspaceDown,
     Team,
     Settings,
     /// The teammate's question that waits longest.
@@ -88,6 +92,10 @@ pub enum KeyInput {
     Unknown(Option<String>),
     /// F1 without the prefix, as the terminal sent it.
     F1(Vec<u8>),
+    /// Text the terminal pasted. Nothing in it is a key.
+    Paste(Vec<u8>),
+    /// A paste of more than `MAX_PASTE` bytes; none of it is kept.
+    LongPaste,
     Mouse(MouseEvent),
     /// The terminal's answer to `ASK_BACKGROUND`: red, green and blue.
     Background([u8; 3]),
@@ -107,6 +115,46 @@ pub struct KeyParser {
     /// An escape sequence that may be a mouse report (`ESC [ <`), outside the prefix, or the
     /// answer about the background (`ESC ] 11 ;`), which comes at any time.
     escape: Vec<u8>,
+    /// The paste that is being read.
+    paste: Option<Paste>,
+}
+
+/// What came of a paste so far.
+#[derive(Debug, Default)]
+struct Paste {
+    bytes: Vec<u8>,
+    /// It is too long: only what can be the beginning of its end is kept.
+    long: bool,
+}
+
+impl Paste {
+    /// Takes the next byte; `true` when the marker at the end is complete, which is taken off.
+    fn ends_with(&mut self, byte: u8) -> bool {
+        self.bytes.push(byte);
+        if self.bytes.ends_with(PASTE_END) {
+            self.bytes.truncate(self.bytes.len() - PASTE_END.len());
+            return true;
+        }
+        let end = PASTE_END.len() - 1;
+        self.long |= self.bytes.len() > MAX_PASTE + end;
+        if self.long {
+            self.bytes = self.bytes.split_off(self.bytes.len().saturating_sub(end));
+        }
+        false
+    }
+
+    fn input(self) -> KeyInput {
+        match self.long {
+            true => KeyInput::LongPaste,
+            false => KeyInput::Paste(self.bytes),
+        }
+    }
+}
+
+/// Whether a marker around a paste has begun. No key begins like this and stops there, so the
+/// rest is waited for, however late: taken for keys, the lines of the paste would run.
+fn begins_marker(bytes: &[u8]) -> bool {
+    bytes.len() > 2 && (PASTE_START.starts_with(bytes) || PASTE_END.starts_with(bytes))
 }
 
 /// What a byte does to an escape sequence that may be a report of the terminal.
@@ -131,11 +179,17 @@ impl KeyParser {
         self.armed = false;
     }
 
+    /// Whether the end of a paste is awaited.
+    pub fn pasting(&self) -> bool {
+        self.paste.is_some()
+    }
+
     /// Whether an escape sequence waits for more bytes. A read can end anywhere in a mouse
     /// report or an arrow key, so `ESC` and `ESC [` wait too; the caller flushes them when
     /// nothing follows within a moment (a lone Esc key).
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty() || !(self.escape.is_empty() || self.answering())
+        let command = !(self.pending.is_empty() || begins_marker(&self.pending));
+        command || !(self.escape.is_empty() || self.answering() || begins_marker(&self.escape))
     }
 
     /// Whether the answer about the background has begun. No key does this, so the rest of it
@@ -146,13 +200,16 @@ impl KeyParser {
 
     /// The bytes of a waiting key such as `ESC` or `ESC [`, for the session. A started mouse report
     /// (`ESC [ <`, which no key produces) whose end never came is dropped, not typed. After
-    /// the prefix a lone Esc takes the prefix back.
+    /// the prefix a lone Esc takes the prefix back. A paste ends here, with what came of it.
     pub fn flush_pending(&mut self) -> Vec<KeyInput> {
-        if !self.pending.is_empty() {
+        if let Some(paste) = self.paste.take() {
+            return vec![paste.input()];
+        }
+        if !(self.pending.is_empty() || begins_marker(&self.pending)) {
             self.pending.clear();
             self.armed = false;
         }
-        if self.escape.is_empty() || self.answering() {
+        if self.escape.is_empty() || self.answering() || begins_marker(&self.escape) {
             return Vec::new();
         }
         let escape = std::mem::take(&mut self.escape);
@@ -192,6 +249,16 @@ impl KeyParser {
         Escape::Dropped
     }
 
+    /// Whether `bytes` are a whole marker around a paste. The first one begins it, and takes the
+    /// prefix back; the other one came too late for its paste and is no key.
+    fn is_marker(&mut self, bytes: &[u8]) -> bool {
+        if bytes == PASTE_START {
+            self.armed = false;
+            self.paste = Some(Paste::default());
+        }
+        bytes == PASTE_START || bytes == PASTE_END
+    }
+
     fn escape_step(&mut self, byte: u8) -> Escape {
         if self.escape.get(1).unwrap_or(&byte) == &ANSWER[1] {
             return self.answer_step(byte);
@@ -203,6 +270,14 @@ impl KeyParser {
                 return Escape::More;
             }
             return Escape::Done(Some(KeyInput::F1(std::mem::take(&mut self.escape))));
+        }
+        if begins_marker(&self.escape) {
+            let marker = std::mem::take(&mut self.escape);
+            if self.is_marker(&marker) {
+                return Escape::Done(None);
+            }
+            self.escape = marker;
+            return Escape::More;
         }
         self.escape.pop();
         let mouse = self.escape.len() < 3 || self.escape.starts_with(MOUSE);
@@ -238,6 +313,13 @@ impl KeyParser {
             out.push(input);
         };
         for &byte in bytes {
+            if let Some(mut paste) = self.paste.take() {
+                match paste.ends_with(byte) {
+                    true => put(&mut out, &mut forward, paste.input()),
+                    false => self.paste = Some(paste),
+                }
+                continue;
+            }
             if !self.escape.is_empty() {
                 match self.escape_step(byte) {
                     Escape::More => continue,
@@ -305,7 +387,9 @@ impl KeyParser {
             if complete || broken {
                 let sequence = std::mem::take(&mut self.pending);
                 self.armed = false;
-                let input = if sequence.starts_with(MOUSE) {
+                let input = if self.is_marker(&sequence) {
+                    None
+                } else if sequence.starts_with(MOUSE) {
                     parse_sgr_mouse(&sequence).map(KeyInput::Mouse)
                 } else if F1.contains(&sequence.as_slice()) {
                     // After the prefix it always reaches the program.
@@ -327,6 +411,11 @@ impl KeyParser {
 }
 
 const ESC: u8 = 0x1b;
+/// What a terminal puts around a paste.
+pub(super) const PASTE_START: &[u8] = b"\x1b[200~";
+pub(super) const PASTE_END: &[u8] = b"\x1b[201~";
+/// Nobody pastes this much on purpose, and it stays in memory until its end has come.
+pub(super) const MAX_PASTE: usize = 4 * 1024 * 1024;
 /// What terminals send for F1.
 const F1: [&[u8]; 2] = [b"\x1bOP", b"\x1b[11~"];
 const BEL: u8 = 0x07;
@@ -463,6 +552,100 @@ mod tests {
         assert!(p.has_pending());
         assert_eq!(p.flush_pending(), vec![typed("\x1b]")]);
         assert_eq!(feed(&mut p, b"\x1b]x"), vec![typed("\x1b]x")]);
+    }
+
+    fn pasted(text: &str) -> KeyInput {
+        KeyInput::Paste(text.into())
+    }
+
+    #[test]
+    fn a_paste_is_one_input_wherever_it_is_cut() {
+        // A command, a mouse report, F1, the prefix, a colour and other markers in it are text.
+        let text =
+            "ls\r\x02c\x1b[<0;1;1M\x1bOP\x1b]11;rgb:ff/ff/ff\x07\x1b[200~\x1b[201\x1b[20çş\n";
+        let typed = |text: &str| KeyInput::Forward(text.into());
+        for (before, first) in [("ab", Some(typed("ab"))), ("\x02", None)] {
+            let all = [before, "\x1b[200~", text, "\x1b[201~", "cd"].concat();
+            let wanted: Vec<_> = first
+                .into_iter()
+                .chain([pasted(text), typed("cd")])
+                .collect();
+            for cut in 0..=all.len() {
+                let mut p = KeyParser::default();
+                let mut got = feed(&mut p, &all.as_bytes()[..cut]);
+                // A key is not waited for longer than a moment, a begun marker or paste is.
+                if p.has_pending() {
+                    assert!((1..3).contains(&(cut - before.len())), "{cut}");
+                }
+                got.extend(feed(&mut p, &all.as_bytes()[cut..]));
+                let mut joined: Vec<KeyInput> = Vec::new();
+                for input in got {
+                    match (joined.last_mut(), input) {
+                        (Some(KeyInput::Forward(all)), KeyInput::Forward(more)) => all.extend(more),
+                        (_, input) => joined.push(input),
+                    }
+                }
+                assert_eq!(joined, wanted, "{cut}");
+                assert!(!p.armed() && !p.pasting(), "{cut}");
+            }
+            let mut p = KeyParser::default();
+            let bytes = all.as_bytes().iter();
+            let got: Vec<_> = bytes.flat_map(|b| p.feed(&[*b])).collect();
+            assert!(got.contains(&pasted(text)), "byte by byte: {got:?}");
+        }
+    }
+
+    #[test]
+    fn keys_that_begin_like_a_paste_reach_the_program_whole() {
+        for key in ["\x1b[2~", "\x1b[20~", "\x1b[21~", "\x1b[2;5~", "\x1b[202~"] {
+            for cut in 0..=key.len() {
+                let mut p = KeyParser::default();
+                let mut got = feed(&mut p, &key.as_bytes()[..cut]);
+                got.extend(feed(&mut p, &key.as_bytes()[cut..]));
+                let bytes = got.into_iter().flat_map(|input| match input {
+                    KeyInput::Forward(bytes) => bytes,
+                    other => panic!("{other:?}"),
+                });
+                assert_eq!(bytes.collect::<Vec<_>>(), key.as_bytes(), "{cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paste_whose_end_does_not_come_is_let_go() {
+        let mut p = KeyParser::default();
+        assert_eq!(feed(&mut p, b"\x1b[200~ls\rrm"), vec![]);
+        assert!(p.pasting() && !p.has_pending());
+        assert_eq!(p.flush_pending(), vec![pasted("ls\rrm")]);
+        assert!(!p.pasting());
+        // Its end comes late after all, and is no key.
+        assert_eq!(
+            feed(&mut p, b"\x1b[201~x"),
+            vec![KeyInput::Forward(b"x".to_vec())]
+        );
+    }
+
+    #[test]
+    fn a_paste_that_is_too_long_is_not_kept_and_not_typed() {
+        for (length, wanted) in [
+            (MAX_PASTE, None),
+            (MAX_PASTE + 1, Some(KeyInput::LongPaste)),
+            (3 * MAX_PASTE, Some(KeyInput::LongPaste)),
+        ] {
+            let text = "a\r".repeat(length)[..length].to_owned();
+            let mut p = KeyParser::default();
+            assert_eq!(feed(&mut p, b"\x1b[200~"), vec![]);
+            assert_eq!(feed(&mut p, text.as_bytes()), vec![]);
+            let kept = p.paste.as_ref().unwrap().bytes.len();
+            assert!(kept <= MAX_PASTE + PASTE_END.len(), "{kept}");
+            let got = feed(&mut p, b"\x1b[201~x");
+            let wanted = wanted.unwrap_or(pasted(&text));
+            assert!(
+                got == [wanted, KeyInput::Forward(b"x".to_vec())],
+                "{length}: {} inputs",
+                got.len()
+            );
+        }
     }
 
     #[test]
@@ -662,10 +845,6 @@ mod tests {
         assert_eq!(
             feed(&mut p, b"\x1b[A"),
             vec![KeyInput::Forward(b"\x1b[A".to_vec())]
-        );
-        assert_eq!(
-            feed(&mut p, b"\x1b[200~hi\x1b[201~"),
-            vec![KeyInput::Forward(b"\x1b[200~hi\x1b[201~".to_vec())]
         );
         assert_eq!(
             feed(&mut p, b"\x1ba"),
