@@ -41,6 +41,8 @@ pub(super) enum Opens {
     Unsent(u64),
     /// All of a text that the message may have no room for.
     Text(String),
+    /// Terminals that got a tab behind, with their names; the first one is shown.
+    New(Vec<(SessionId, String)>),
 }
 
 impl Toast {
@@ -180,6 +182,71 @@ impl App {
         self.toasts.list.retain(|t| t.opens.as_ref() != Some(opens));
     }
 
+    /// These terminals were opened elsewhere and got a tab behind: one message for all of them,
+    /// and a click or the key for what needs you shows the first.
+    pub(super) fn say_opened(&mut self, mut new: Vec<(SessionId, String)>) {
+        if new.is_empty() {
+            return;
+        }
+        if self.settings.no_messages {
+            let names: Vec<&str> = new.iter().map(|(_, name)| name.as_str()).collect();
+            let names = names.join(", ");
+            let text = self.texts.fmt("tui.status.opened", &[("names", &names)]);
+            self.notice = Some(Notice::Text(text));
+            return;
+        }
+        let mut old = Vec::new();
+        self.toasts.list.retain_mut(|t| match &mut t.opens {
+            Some(Opens::New(all)) => {
+                old.append(all);
+                false
+            }
+            _ => true,
+        });
+        new.extend(old);
+        let text = self.opened_text(&new);
+        self.say_to_open(Opens::New(new), text);
+    }
+
+    fn opened_text(&self, new: &[(SessionId, String)]) -> String {
+        let name = new.first().map_or("", |(_, name)| name);
+        match new.len() {
+            1 => self.texts.fmt("tui.toast.opened", &[("name", name)]),
+            all => {
+                let count = (all - 1).to_string();
+                let words = [("name", name), ("count", count.as_str())];
+                self.texts.fmt("tui.toast.opened_more", &words)
+            }
+        }
+    }
+
+    /// Takes the terminals from that message that were gone to or closed since.
+    fn prune_opened(&mut self) {
+        let here = self.terminal_in_focus().cloned();
+        let mut list = std::mem::take(&mut self.toasts.list);
+        list.retain_mut(|toast| {
+            let Some(Opens::New(new)) = &mut toast.opens else {
+                return true;
+            };
+            let before = new.len();
+            new.retain(|(id, _)| here.as_ref() != Some(id) && self.pane_of(id).is_some());
+            if !new.is_empty() && new.len() != before {
+                toast.text = self.opened_text(new);
+            }
+            !new.is_empty()
+        });
+        self.toasts.list = list;
+    }
+
+    /// Those terminals, the one that a click shows first.
+    fn opened(&self) -> impl Iterator<Item = &SessionId> {
+        let lists = self.toasts.list.iter().filter_map(|t| match &t.opens {
+            Some(Opens::New(new)) => Some(new),
+            _ => None,
+        });
+        lists.flatten().map(|(id, _)| id)
+    }
+
     /// The program of a pane that was closed goes on: says so, and a click brings it back.
     pub(super) fn say_goes_on(&mut self, id: SessionId) {
         let name = self.name_of(&id).unwrap_or_default();
@@ -193,6 +260,7 @@ impl App {
         if self.overlay.is_some() || self.help {
             return;
         }
+        self.prune_opened();
         let passed = now.saturating_duration_since(last);
         let here = self.terminal_in_focus().cloned();
         self.toasts.list.retain_mut(|t| {
@@ -214,10 +282,15 @@ impl App {
         let most = if area.height < LOW { 1 } else { MOST };
         let mut y = panes.y + 1;
         let mut shown = Vec::new();
+        let next = self.next_wanting();
         for (index, toast) in self.toasts.list.iter().take(most).enumerate() {
             let mut text = toast.text.clone();
             // The key is named only while it leads there.
-            if toast.mark.is_some() && toast.about == self.next_wanting() {
+            let leads = match &toast.opens {
+                Some(Opens::New(new)) => new.first().map(|(id, _)| id),
+                _ => toast.about.as_ref().filter(|_| toast.mark.is_some()),
+            };
+            if leads.is_some() && leads == next.as_ref() {
                 text.push_str(" · Ctrl+B g");
             }
             let sign = toast.mark.map_or(0, |_| 2);
@@ -289,18 +362,30 @@ impl App {
             (Some(Opens::Question(id)), _) => self.read_question(Some(&id)),
             (Some(Opens::Unsent(key)), _) => self.open_unsent(key),
             (Some(Opens::Text(text)), _) => self.show_text(text),
+            (Some(Opens::New(mut new)), _) => {
+                let (id, _) = new.remove(0);
+                self.go_to(&id, effects);
+                self.say_opened(new);
+            }
             (None, Some(id)) => self.go_to(&id, effects),
             (None, None) => {}
         }
         true
     }
 
-    /// The terminals that wait for you, then the finished ones, each in the column's order.
+    /// The terminals that wait for you, then the finished ones, each in the column's order, and
+    /// last those a message on the screen says are new.
     fn wanting(&self) -> Vec<SessionId> {
         let all = self.terminals();
         let with = |mark| all.iter().filter(move |t| t.mark == Some(mark));
         let ids = with(Mark::Waiting).chain(with(Mark::Done));
-        ids.map(|t| t.id.clone()).collect()
+        let mut ids: Vec<SessionId> = ids.map(|t| t.id.clone()).collect();
+        for id in self.opened().filter(|id| self.pane_of(id).is_some()) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 
     /// Where the key for it goes from here: the next one, and around.
@@ -317,7 +402,10 @@ impl App {
 
     pub(super) fn go_to_wanting(&mut self, effects: &mut Vec<Effect>) {
         match self.next_wanting() {
-            Some(id) => self.go_to(&id, effects),
+            Some(id) => {
+                self.go_to(&id, effects);
+                self.prune_opened();
+            }
             None => self.notice = Some(Notice::Text(self.texts.get("tui.toast.nothing"))),
         }
     }
@@ -479,6 +567,140 @@ mod tests {
             "{}",
             screen[3]
         );
+    }
+
+    /// `ids` run in this folder; started elsewhere while a line is begun here.
+    fn started(app: &mut App, ids: &[(char, &str)]) {
+        let known = [('a', "api"), ('b', "tests")];
+        let all = known.iter().chain(ids);
+        let all = all.map(|(c, name)| (sid(*c), (*name).to_owned()));
+        for effect in app.sync_running(all.collect()) {
+            if let Effect::Attach { session, alias } = effect {
+                app.add_session(session, alias, 56, 20);
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_that_got_a_tab_behind_is_told() {
+        for language in ["en", "tr"] {
+            let mut app = app();
+            app.speak(Messages::for_language(language));
+            let now = Instant::now();
+            // What is there when the workspace opens is no news.
+            started(&mut app, &[('c', "old")]);
+            assert_eq!(texts(&app), [""; 0]);
+            // Nor is one that is in front.
+            started(&mut app, &[('c', "old"), ('d', "first")]);
+            assert_eq!(texts(&app), [""; 0]);
+            assert_eq!(app.terminal_in_focus(), Some(&sid('d')));
+
+            app.on_keys(b"fix the", AREA);
+            started(&mut app, &[('c', "old"), ('d', "first"), ('e', "deploy")]);
+            assert_eq!(app.terminal_in_focus(), Some(&sid('d')));
+            let one = match language {
+                "en" => "deploy opened: click to show it",
+                _ => "deploy açıldı: görmek için tıkla",
+            };
+            assert_eq!(texts(&app), [one]);
+            let screen = rows(&app, (80, 24));
+            let line = format!(" {one} · Ctrl+B g × ┃");
+            assert!(screen[2].contains(&line), "{screen:#?}");
+            // It takes no key.
+            let effects = app.on_keys(b"x", AREA);
+            assert!(
+                matches!(&effects[..], [Effect::Input { session, .. }] if *session == sid('d'))
+            );
+
+            // The next ones join it.
+            started(
+                &mut app,
+                &[
+                    ('c', "old"),
+                    ('d', "first"),
+                    ('e', "deploy"),
+                    ('f', "logs"),
+                    ('0', "db"),
+                ],
+            );
+            let three = match language {
+                "en" => "logs and 2 more opened: click to show",
+                _ => "logs ve 2 terminal daha açıldı: tıkla",
+            };
+            assert_eq!(texts(&app), [three]);
+            let screen = rows(&app, (80, 24));
+            let line = format!(" {three} · Ctrl+B g × ┃");
+            assert!(screen[2].contains(&line), "{screen:#?}");
+
+            // A click shows the first, and the others are still told.
+            press(&mut app, "logs", now + Duration::from_secs(9));
+            assert_eq!(app.terminal_in_focus(), Some(&sid('f')));
+            app.tick(now + Duration::from_secs(9));
+            assert_eq!(texts(&app).len(), 1);
+            assert!(texts(&app)[0].starts_with("db "), "{:?}", texts(&app));
+            // The key goes to the others, and then there is nothing left.
+            app.on_keys(b"\x02g", AREA);
+            assert_eq!(app.terminal_in_focus(), Some(&sid('0')));
+            app.on_keys(b"\x02g", AREA);
+            assert_eq!(app.terminal_in_focus(), Some(&sid('e')));
+            app.tick(now + Duration::from_secs(10));
+            assert_eq!(texts(&app), [""; 0]);
+        }
+    }
+
+    /// Somebody else changed the tabs: that is no opening of the workspace.
+    #[test]
+    fn one_behind_is_told_after_the_layout_came_from_elsewhere() {
+        for told_before in [false, true] {
+            let mut app = app();
+            started(&mut app, &[]);
+            app.on_keys(b"fix the", AREA);
+            let theirs = app.layout.clone();
+            if told_before {
+                started(&mut app, &[('e', "deploy")]);
+            }
+            app.follow(theirs);
+            app.add_session(sid('a'), "api".into(), 56, 20);
+            app.add_session(sid('b'), "tests".into(), 56, 20);
+            app.tick(Instant::now());
+            started(&mut app, &[('e', "deploy")]);
+            assert_eq!(app.terminal_in_focus(), Some(&sid('a')));
+            assert_eq!(texts(&app), ["deploy opened: click to show it"]);
+        }
+    }
+
+    #[test]
+    fn one_behind_is_told_in_the_bar_when_messages_are_off() {
+        let mut app = app();
+        app.settings.no_messages = true;
+        started(&mut app, &[]);
+        app.on_keys(b"fix the", AREA);
+        started(&mut app, &[('e', "deploy"), ('f', "logs")]);
+        assert_eq!(texts(&app), [""; 0]);
+        let bar = app.status_bar(AREA).left.1;
+        assert!(bar.contains("In new tabs: deploy, logs"), "{bar}");
+    }
+
+    /// The message was removed or its terminals were closed: the key does not lead there.
+    #[test]
+    fn what_is_told_no_more_is_not_gone_to() {
+        for cross in [true, false] {
+            let mut app = app();
+            started(&mut app, &[]);
+            app.on_keys(b"fix the", AREA);
+            started(&mut app, &[('e', "deploy")]);
+            let later = Instant::now() + Duration::from_secs(1);
+            match cross {
+                true => drop(press(&mut app, " × ", later)),
+                false => {
+                    app.layout.close_tab(2);
+                    app.tick(later);
+                }
+            }
+            assert_eq!(texts(&app), [""; 0]);
+            app.on_keys(b"\x02g", AREA);
+            assert_eq!(app.terminal_in_focus(), Some(&sid('a')));
+        }
     }
 
     #[test]

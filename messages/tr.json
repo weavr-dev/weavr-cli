@@ -1098,7 +1098,11 @@
   "tui.unsent.state": "gönderilmedi",
   "tui.status.unsent_one": "1 soru gönderilemedi: Ctrl+B q",
   "tui.status.unsent": "{count} soru gönderilemedi: Ctrl+B q",
-  "tui.status.line_gone": "Önce Esc: yazdığın panel kapandı.",
   "tui.team.changing": "Son değişiklik hâlâ sürüyor. Birazdan yeniden dene.",
-  "tui.input.answer_to": "@{login} için yanıtın"
+  "tui.input.answer_to": "@{login} için yanıtın",
+  "tui.status.pane_closed": "Panel kapandı: tıkla ya da Ctrl+B ←→",
+  "tui.status.not_started": "Başlamadı: tıkla ya da Ctrl+B ←→",
+  "tui.status.opened": "Yeni sekmelerde: {names}",
+  "tui.toast.opened": "{name} açıldı: görmek için tıkla",
+  "tui.toast.opened_more": "{name} ve {count} terminal daha açıldı: tıkla"
 }

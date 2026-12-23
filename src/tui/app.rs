@@ -376,7 +376,7 @@ pub struct App {
     /// resized) only when brought into a pane.
     unattached: Vec<(SessionId, String)>,
     /// Whether the service's sessions were listed since this workspace was opened.
-    synced: bool,
+    pub(super) synced: bool,
     /// When a key was last pressed.
     pub(super) typed_at: Option<std::time::Instant>,
     /// It has been said how an address is opened.
@@ -998,7 +998,7 @@ impl App {
             match input {
                 // Pressed for a window that closed by itself in that moment.
                 KeyInput::Forward(bytes) if bytes == b"\r" && self.enter_is_late() => {}
-                KeyInput::Forward(bytes) if self.goes_nowhere(&bytes) => {}
+                KeyInput::Forward(_) if self.begun.gone.is_some() => {}
                 KeyInput::Forward(bytes) => {
                     match bytes.iter().all(|b| *b == b'\r') {
                         true if !self.enter_is_meant() => continue,
@@ -1921,6 +1921,7 @@ impl App {
     pub(super) fn show_in(&mut self, pane: PaneId, id: SessionId, effects: &mut Vec<Effect>) {
         self.layout.assign(pane, id.clone());
         self.focus(pane);
+        self.line_is_found(&id);
         effects.push(Effect::SaveLayout);
         if let Some(at) = self.unattached.iter().position(|(other, _)| *other == id) {
             let (session, alias) = self.unattached.remove(at);
@@ -1948,7 +1949,7 @@ impl App {
         let recent = self.typed_at.is_some_and(|at| at.elapsed() < TYPING);
         let busy = recent || self.is_within_a_line();
         let front = !(opening || busy || self.overlay.is_some());
-        let mut effects = Vec::new();
+        let (mut effects, mut behind) = (Vec::new(), Vec::new());
         let (known, new): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unattached)
             .into_iter()
             .partition(|(id, _)| self.layout.is_background(id) || self.pane_of(id).is_some());
@@ -1961,12 +1962,16 @@ impl App {
             self.layout.assign(pane, session.clone());
             if !(front || first) {
                 self.layout.active_tab = active;
+                if !opening {
+                    behind.push((session.clone(), alias.clone()));
+                }
             }
             effects.push(Effect::Attach { session, alias });
         }
         if !effects.is_empty() {
             effects.push(Effect::SaveLayout);
         }
+        self.say_opened(behind);
         effects
     }
 
