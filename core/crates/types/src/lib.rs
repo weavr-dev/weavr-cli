@@ -46,4 +46,4 @@ pub use layout::{
 pub use provider::Provider;
 pub use started::{Continues, below_a_shell, tool_in};
 pub use state::{SessionState, TermSize};
-pub use time::iso8601_utc;
+pub use time::{iso8601_utc, ms_of_iso8601};

@@ -13,7 +13,7 @@ use weavr_types::SessionId;
 use super::app::{App, Effect, Notice, collect_sessions};
 use super::hits::{clip, contains, width};
 use super::keys::MouseButton;
-use super::questions::State;
+use super::tree::ENDED;
 use super::view::stage_style;
 use super::watch::{Mark, News, Sample};
 
@@ -30,12 +30,30 @@ const LEAST: u16 = 20;
 /// What removes a message, at its end.
 const CROSS: &str = " × ";
 
+/// What a click on a message opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Opens {
+    /// A question asked here that ended.
+    Asked(String),
+    /// A teammate's question that was answered here.
+    Question(String),
+    /// A question that could not be sent.
+    Unsent(u64),
+    /// All of a text that the message may have no room for.
+    Text(String),
+}
+
+impl Toast {
+    fn tells_of(&self, id: &str) -> bool {
+        matches!(&self.opens, Some(Opens::Asked(asked)) if asked == id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Toast {
     /// The terminal it is about: a click goes there.
     about: Option<SessionId>,
-    /// The sent question that ended: a click opens it.
-    asked: Option<String>,
+    opens: Option<Opens>,
     mark: Option<Mark>,
     text: String,
     since: Instant,
@@ -70,9 +88,7 @@ impl App {
             if self.settings.no_messages || self.terminal_in_focus() == Some(&id) {
                 continue;
             }
-            // Its card says already that the agent works on a question or answered it.
-            let card = self.questions.on_card().filter(|q| q.session == *session);
-            if *news == News::Finished && card.is_some_and(|q| !matches!(q.state, State::Asked)) {
+            if *news == News::Finished && self.questions.about(session) {
                 continue;
             }
             let (key, mark) = match news {
@@ -103,7 +119,7 @@ impl App {
         list.retain(|t| t.about != about || (about.is_none() && t.text != text));
         let toast = Toast {
             about,
-            asked: None,
+            opens: None,
             mark,
             text,
             since,
@@ -134,15 +150,34 @@ impl App {
     /// opens it.
     pub(super) fn say_asked(&mut self, id: String, text: String) {
         self.forget_answer_toast(&id);
+        self.say_to_open(Opens::Asked(id), text);
+    }
+
+    /// A message that a click opens something with.
+    pub(super) fn say_to_open(&mut self, opens: Opens, text: String) {
         self.say_for(None, text.clone(), FAILURE_STAYS);
         let mut list = self.toasts.list.iter_mut();
         if let Some(toast) = list.find(|t| t.about.is_none() && t.text == text) {
-            toast.asked = Some(id);
+            toast.opens = Some(opens);
         }
     }
 
     pub(super) fn forget_answer_toast(&mut self, id: &str) {
-        self.toasts.list.retain(|t| t.asked.as_deref() != Some(id));
+        self.toasts.list.retain(|t| !t.tells_of(id));
+    }
+
+    /// Whether a message on the screen says how the question asked here ended.
+    pub(super) fn tells_of(&self, id: &str) -> bool {
+        self.toasts.list.iter().any(|t| t.tells_of(id))
+    }
+
+    pub(super) fn has_toast_to(&self, opens: &Opens) -> bool {
+        let mut list = self.toasts.list.iter();
+        list.any(|t| t.opens.as_ref() == Some(opens))
+    }
+
+    pub(super) fn forget_toast_to(&mut self, opens: &Opens) {
+        self.toasts.list.retain(|t| t.opens.as_ref() != Some(opens));
     }
 
     /// The program of a pane that was closed goes on: says so, and a click brings it back.
@@ -249,10 +284,13 @@ impl App {
         if contains(hit.cross, col, row) {
             return true;
         }
-        if let Some(id) = toast.asked {
-            self.read_answer(id, effects);
-        } else if let Some(id) = toast.about {
-            self.go_to(&id, effects);
+        match (toast.opens, toast.about) {
+            (Some(Opens::Asked(id)), _) => self.read_answer(id, effects),
+            (Some(Opens::Question(id)), _) => self.read_question(Some(&id)),
+            (Some(Opens::Unsent(key)), _) => self.open_unsent(key),
+            (Some(Opens::Text(text)), _) => self.show_text(text),
+            (None, Some(id)) => self.go_to(&id, effects),
+            (None, None) => {}
         }
         true
     }
@@ -303,7 +341,7 @@ impl App {
     }
 
     /// The most pressing sign of a tab with an agent in it, or a space for one; also that a
-    /// program in it ended with an error.
+    /// program in it ended with an error, or that all of them ended.
     pub(super) fn tab_sign(&self, index: usize) -> Option<(char, Option<Mark>)> {
         let mut shown = Vec::new();
         collect_sessions(&self.layout.tabs.get(index)?.root, &mut shown);
@@ -311,7 +349,10 @@ impl App {
         let failed: Vec<Option<Mark>> = failed.map(|_| Some(Mark::Failed)).collect();
         let agents = shown.iter().filter_map(|id| self.agents.of(id.as_str()));
         let marks: Vec<Option<Mark>> = agents.map(|a| a.mark).chain(failed).collect();
-        let mark = *marks.iter().max()?;
+        let Some(mark) = marks.iter().max().copied() else {
+            let ended = |id: &&SessionId| self.sessions.get(id).is_some_and(|s| s.ended.is_some());
+            return (!shown.is_empty() && shown.iter().all(ended)).then_some((ENDED, None));
+        };
         Some((mark.map_or(' ', Mark::symbol), mark))
     }
 }

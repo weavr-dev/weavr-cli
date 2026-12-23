@@ -13,6 +13,7 @@ use super::hits::{clip, contains, width};
 use super::keymap::{self, COMMANDS, Needs};
 use super::keys::TuiCommand;
 use super::launch::{What, Where};
+use super::meant::Spot;
 use super::overlay::{Action, Key, Outcome, Overlay, Page, draw_row, key_in, title};
 use super::theme::{self, AUTO, Theme};
 use super::watch::Mark;
@@ -320,6 +321,19 @@ impl Palette {
         }
     }
 
+    pub(super) fn spots(&self, area: Rect) -> Vec<Spot> {
+        let rows = self.rects(area).rows.into_iter();
+        let spot = |(place, row): (Rect, Row)| match row {
+            Row::Heading(_) => None,
+            Row::Entry(index) => {
+                let does = format!("{:?}", self.entries[index].action);
+                let name = does.clone();
+                Some(Spot { place, name, does })
+            }
+        };
+        rows.filter_map(spot).collect()
+    }
+
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         let rects = self.rects(area);
         let block = Block::bordered()
@@ -570,6 +584,12 @@ impl App {
             words: self.words("mouse"),
             ..entry(Section::Open, mouse, String::new(), Action::MouseHelp)
         });
+        let font = self.texts.get("tui.commands.font");
+        all.push(Entry {
+            only_found: true,
+            words: self.words("font"),
+            ..entry(Section::Open, font, String::new(), Action::FontHelp)
+        });
         all.extend(self.setting_entries());
         all
     }
@@ -593,6 +613,7 @@ impl App {
         let mut found = Vec::new();
         let here = self.terminal_in_focus().cloned();
         for place in self.terminals() {
+            let sign = place.sign();
             let mut about = vec![place.name];
             let ended = place.ended.then_some("tui.stage.ended");
             let state = place.mark.map(Mark::key).or(ended);
@@ -609,7 +630,7 @@ impl App {
             };
             let entry = Entry {
                 section: Section::Go,
-                sign: Some(place.mark.map_or('·', Mark::symbol)),
+                sign: Some(sign),
                 text: about.join(" · "),
                 aside: tab.unwrap_or_default(),
                 action: Action::GoTo(place.id),
@@ -875,7 +896,8 @@ mod tests {
             ("quit", "Leave Weavr (everything keeps running)"),
             ("exit", "Leave Weavr (everything keeps running)"),
             ("close", "Close the pane (its terminal keeps running)"),
-            ("kill", "Terminate the program in this terminal…"),
+            ("kill", "End the program in this terminal…"),
+            ("terminate", "End the program in this terminal…"),
             ("resize", "Move the border to the left"),
             ("restart", "New terminal…"),
             ("window", "New terminal…"),
@@ -897,6 +919,7 @@ mod tests {
             ("command", "Help: all keys"),
             ("options", "Settings"),
             ("zoom", "Hide or show the left column"),
+            ("font", "Text and its size: your terminal decides"),
         ];
         let turkish = [
             ("tema", "Renkler"),
@@ -908,7 +931,8 @@ mod tests {
             ("temizle", "Kabukla yeni sekme"),
             ("çık", "Weavr'dan çık (her şey çalışmaya devam eder)"),
             ("kapat", "Paneli kapat (terminali çalışmaya devam eder)"),
-            ("durdur", "Bu terminaldeki programı sonlandır…"),
+            ("durdur", "Bu terminaldeki programı bitir…"),
+            ("sonlandır", "Bu terminaldeki programı bitir…"),
             ("boyut", "Kenarı sola taşı"),
             ("pencere", "Yeni terminal…"),
             ("aç", "Yeni terminal…"),
@@ -929,6 +953,7 @@ mod tests {
             ("komut", "Yardım: bütün tuşlar"),
             ("seçenek", "Ayarlar"),
             ("büyüt", "Sol sütunu gizle ya da göster"),
+            ("yazı tipi", "Yazı ve boyutu: terminalin belirler"),
         ];
         let mut wrong = Vec::new();
         for (language, words) in [("en", &english[..]), ("tr", &turkish[..])] {
@@ -1060,7 +1085,7 @@ mod tests {
             );
         }
         // There is no such thing here, and nothing else is offered for it.
-        for typed in ["font", "xterm"] {
+        for typed in ["zebra", "xterm"] {
             assert_eq!(action("en", typed), None, "{typed}");
         }
         // Words nobody sees are not on the screen.
@@ -1111,6 +1136,7 @@ mod tests {
                     | Action::ToggleF1
                     | Action::Paste(_)
                     | Action::MouseHelp
+                    | Action::FontHelp
                     | Action::ShowUpdates
             );
             assert!(harmless, "{entry:?}");

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use weavr_types::{Continues, PaneId, Provider, SessionId, tool_in, workspace_key};
 
@@ -17,7 +18,7 @@ use super::hits::{clip, contains, width};
 use super::keymap::shortcut;
 use super::keys::TuiCommand;
 use super::launch::What;
-use super::overlay::{Action, Item};
+use super::overlay::{Action, Item, wrap};
 use super::shown::Shown;
 use crate::ipc::SessionView;
 
@@ -168,6 +169,7 @@ impl App {
 
     /// The session's process ended, now or before its workspace was opened.
     pub fn on_ended(&mut self, id: &SessionId, code: Option<i32>) {
+        self.line_is_cut(id);
         let size = self.pane_size(id);
         let Some(session) = self.sessions.get_mut(id) else {
             return;
@@ -426,7 +428,41 @@ impl App {
         })
     }
 
+    /// Where a pane whose last screen is gone says so, and the rows of it. The service has last
+    /// screens only in its memory, on purpose: they can hold private things.
+    fn gone_note(&self, shown: &Shown) -> Option<(Rect, Vec<String>)> {
+        let session = self.sessions.get(self.ended_in(shown.pane)?)?;
+        if !session.screen_gone {
+            return None;
+        }
+        // Without a border the last row is that of how it ended.
+        let taken = u16::from(!shown.bordered());
+        let room = Rect {
+            height: shown.inner.height.saturating_sub(taken),
+            ..shown.inner
+        };
+        let beside = u16::from(room.width > 2);
+        let rows = wrap(
+            &self.texts.get("tui.ended.no_screen"),
+            room.width.saturating_sub(2 * beside),
+        );
+        let high = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+        let high = high.min(room.height);
+        let place = Rect {
+            x: room.x + beside,
+            y: room.y + (room.height - high) / 2,
+            width: room.width.saturating_sub(2 * beside),
+            height: high,
+        };
+        Some((place, rows))
+    }
+
     pub(super) fn render_ended(&self, frame: &mut Frame<'_>, shown: &Shown) {
+        if let Some((place, rows)) = self.gone_note(shown) {
+            let rows: Vec<Line<'_>> = rows.into_iter().map(Line::from).collect();
+            let note = Paragraph::new(rows).style(self.theme.muted());
+            frame.render_widget(note.alignment(Alignment::Center), place);
+        }
         let Some(line) = self.ended_line(shown) else {
             return;
         };
@@ -559,6 +595,91 @@ mod tests {
         all.iter().find(|t| t.id == sid(id)).map(|t| t.mark)
     }
 
+    /// The service has last screens only in its memory: an empty pane alone would say nothing.
+    #[test]
+    fn a_last_screen_that_is_gone_says_so_and_an_empty_one_does_not() {
+        for (language, first, rest) in [
+            (
+                "en",
+                "Its last screen is gone: the local service",
+                "[Start again]",
+            ),
+            (
+                "tr",
+                "Son ekranı artık yok: yerel servis onu",
+                "[Yeniden başlat]",
+            ),
+        ] {
+            let shows = |code: Option<i32>, bytes: &[u8]| {
+                let mut app = app(language);
+                app.expect_last_screen(&sid('a'), code);
+                app.on_snapshot(&sid('a'), bytes);
+                app.on_ended(&sid('a'), code);
+                rows(&app, (80, 24))
+            };
+            for code in [None, Some(3)] {
+                let shown = shows(code, b"");
+                assert!(shown.concat().contains(first), "{shown:#?}");
+                assert!(shown[22].contains(rest), "{shown:#?}");
+            }
+            // It wrote nothing, and what it said is there.
+            for kept in [&b"\x1b[m\x1b[H\x1b[J"[..], b"refused"] {
+                let shown = shows(Some(3), kept);
+                assert!(!shown.concat().contains(first), "{shown:#?}");
+                assert!(shown[22].contains(rest), "{shown:#?}");
+            }
+        }
+        // Nor one that ended while it was looked at, or that still runs.
+        let mut app = app("en");
+        app.on_snapshot(&sid('a'), b"");
+        assert!(!rows(&app, (80, 24)).concat().contains("last screen"));
+        app.on_ended(&sid('a'), Some(0));
+        assert!(!rows(&app, (80, 24)).concat().contains("last screen"));
+    }
+
+    #[test]
+    fn a_gone_screen_is_told_whole_in_a_narrow_pane_and_covers_no_line_in_a_low_one() {
+        let ended = |bytes: &[u8]| {
+            let mut app = app("tr");
+            app.expect_last_screen(&sid('a'), None);
+            app.on_snapshot(&sid('a'), bytes);
+            app
+        };
+        let mut app = ended(b"");
+        let pane = app.focused_pane().unwrap();
+        app.layout.split(pane, SplitDir::SideBySide).unwrap();
+        let shown = rows(&app, (80, 24));
+        let words = shown.join(" ");
+        for word in ["Son ekranı", "yalnızca", "sürece", "saklar."] {
+            assert!(words.contains(word), "{word}: {shown:#?}");
+        }
+        let (gone, kept) = (ended(b""), ended(b"\x1b[m\x1b[H\x1b[J"));
+        let line = |app: &App, size| {
+            let shown = rows(app, size);
+            shown.into_iter().rfind(|l| l.contains("[Yeniden"))
+        };
+        assert!(line(&gone, (80, 4)).is_some());
+        for size in (1..12).flat_map(|high| [(80, high), (30, high)]) {
+            assert_eq!(line(&gone, size), line(&kept, size), "{size:?}");
+        }
+    }
+
+    /// Nobody waits for one that ended well, and it does not look like one that goes on.
+    #[test]
+    fn a_terminal_that_ended_has_a_sign_of_its_own() {
+        let mut app = app("en");
+        app.on_ended(&sid('b'), Some(0));
+        let shown = rows(&app, (80, 24));
+        assert!(shown[0].contains("2 tests –"), "{}", shown[0]);
+        assert!(shown.iter().any(|l| l.contains("– tests")), "{shown:#?}");
+        assert!(shown.iter().any(|l| l.contains("· deploy")), "{shown:#?}");
+        // An error nobody has seen says more.
+        app.on_ended(&sid('a'), Some(3));
+        app.layout.active_tab = 1;
+        let shown = rows(&app, (80, 24)).concat();
+        assert!(!shown.contains("– deploy"));
+    }
+
     #[test]
     fn a_program_that_ended_says_how_and_offers_to_start_again_or_close() {
         for (language, line) in [
@@ -600,8 +721,10 @@ mod tests {
         // What was typed or clicked as it ended was meant for the program.
         assert_eq!(app.on_keys_at(b"\r", AREA, after(100)), []);
         assert_eq!(click(&mut app, "[Start again]", after(100)), []);
+        // Nor is the Enter behind letters: that is the end of a line.
         assert_eq!(app.on_keys_at(b"ls", AREA, after(900)), []);
-        assert_eq!(app.on_keys_at(b"\r", AREA, after(900)), again);
+        assert_eq!(app.on_keys_at(b"\r", AREA, after(900)), []);
+        assert_eq!(app.on_keys_at(b"\r", AREA, after(1100)), again);
         assert_eq!(click(&mut app, "[Start again]", after(900)), again);
         app.on_keys(b"\x02m", AREA);
         assert!(rows(&app, (80, 24)).concat().contains("› Start again"));
@@ -629,6 +752,7 @@ mod tests {
         };
         let menu = |app: &mut App| {
             app.on_keys(b"\x02m", AREA);
+            app.a_while_later(AREA);
             rows(app, (80, 24)).concat()
         };
         let mut app = four();

@@ -16,12 +16,13 @@ use super::form::Form;
 use super::hits::{clip, contains, width};
 use super::keys::{KeyInput, TuiCommand};
 use super::launch::{Launcher, What, Where};
+use super::meant::Spot;
 use super::palette::Palette;
 use super::questions::Decision;
 use super::sharing::Choice;
 use super::theme::Theme;
 use crate::ipc::ShareWhat;
-use crate::team::TeamShare;
+use crate::team::{ShownTeam, TeamShare};
 
 /// Widest a centred window gets, border included.
 const MAX_WIDTH: u16 = 72;
@@ -180,8 +181,8 @@ pub enum Action {
     UseTeam(String),
     AskTeamName,
     AskJoinCode,
-    AskInvite,
-    OpenInvite,
+    AskInvite(ShownTeam),
+    OpenInvite(ShownTeam),
     SetTheme(&'static str),
     SetLanguage(&'static str),
     ToggleSound,
@@ -195,6 +196,8 @@ pub enum Action {
     /// A question to the agent in a teammate's terminal.
     AskTeammate(TeamShare),
     ReadAnswer(String),
+    /// The field with a question that could not be sent.
+    OpenUnsent(u64),
     /// Takes a question back that has no answer yet.
     TakeBack(String),
     /// The share window for these places, narrowest first.
@@ -258,6 +261,8 @@ pub enum Action {
     ShowUpdates,
     /// What the mouse does, in the help.
     MouseHelp,
+    /// Who decides how the text looks.
+    FontHelp,
     OpenWorkspace(PathBuf),
     NewWorkspace,
     RenameWorkspace(PathBuf),
@@ -275,7 +280,7 @@ pub enum Purpose {
     Server,
     TeamName,
     JoinCode,
-    InviteLogin,
+    InviteLogin(ShownTeam),
     OwnAnswer(String),
     Ask(Box<TeamShare>),
 }
@@ -728,6 +733,27 @@ impl Input {
             }
             Some(row) => self.go_into(&row),
         }
+    }
+
+    /// Whether Enter takes a row of the list instead of what is typed.
+    pub(super) fn has_picked(&self) -> bool {
+        let picker = self.picker.as_ref();
+        picker.is_some_and(|(picker, _)| picker.picked().is_some())
+    }
+
+    pub(super) fn spots(&self, area: Rect) -> Vec<Spot> {
+        let buttons = self.button_rects(area).into_iter();
+        let buttons = buttons.map(|(place, _, key)| (place, format!("{key:?}")));
+        let picker = self.picker.as_ref().map(|(picker, _)| picker);
+        let rows = self.rows(area).into_iter().filter_map(|(place, index)| {
+            let row = picker?.rows.get(index)?;
+            Some((place, format!("{:?} {}", row.kind, row.value)))
+        });
+        let spot = |(place, name): (Rect, String)| {
+            let does = name.clone();
+            Spot { place, name, does }
+        };
+        buttons.chain(rows).map(spot).collect()
     }
 
     /// The rows the list has room for.

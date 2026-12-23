@@ -4,14 +4,14 @@
 use weavr_types::Provider;
 
 use super::app::{App, Effect};
-use super::form::{Does, Form};
+use super::form::{Does, Form, Row};
 use super::keys::TuiCommand;
 use super::overlay::{Action, Item, Overlay, Page, Panel};
 use super::theme::Colours;
 use crate::commands::browser_url;
 use crate::ipc::{LinkState, ShareWhat};
 use crate::skill::{self, State};
-use crate::team::Overview;
+use crate::team::{Overview, ShownTeam};
 
 /// Members listed by name in the team window.
 const MEMBERS_SHOWN: usize = 8;
@@ -38,6 +38,8 @@ pub struct TeamState {
     /// `None` until the relay answered.
     pub overview: Option<Overview>,
     pub busy: bool,
+    /// A change to the team is on its way; the next one waits for it.
+    pub changing: bool,
     /// The result of the last change.
     pub note: Option<String>,
     pub error: Option<String>,
@@ -69,7 +71,7 @@ fn keeps_page(action: &Action) -> bool {
             | Action::TakeBack(_)
             | Action::LoadTeam
             | Action::UseTeam(_)
-            | Action::OpenInvite
+            | Action::OpenInvite(_)
             | Action::SetTheme(_)
             | Action::SetLanguage(_)
             | Action::ToggleSound
@@ -137,6 +139,7 @@ impl App {
             self.team.to_share = None;
         }
         self.share_list = page == Page::ShareWho;
+        self.keep_who();
         if let Some(form) = self.form(page) {
             let selected = form.first();
             self.overlay = Some(Overlay::Form(Form { selected, ..form }));
@@ -152,15 +155,23 @@ impl App {
         let Some((page, selected)) = self.page() else {
             return;
         };
+        self.keep_who();
         if let Some(form) = self.form(page) {
             let Some(Overlay::Form(old)) = &self.overlay else {
                 return;
             };
             let button = |f: &Form| matches!(f.rows[0].does, Does::Button(_));
+            // Others may have come before it: the row is known by what it does or is called.
+            let chosen = &old.rows[selected.min(old.rows.len() - 1)];
+            let same = |row: &Row| match row.does {
+                Does::Turn(..) => row.label == chosen.label,
+                _ => row.does == chosen.does,
+            };
+            let kept = form.rows.iter().position(same);
             // What was only a sentence and buttons has its rows now.
             let selected = match button(old) && !button(&form) {
                 true => form.first(),
-                false => selected.min(form.rows.len() - 1),
+                false => kept.unwrap_or(selected.min(form.rows.len() - 1)),
             };
             let scroll = old.scroll;
             self.overlay = Some(Overlay::Form(Form {
@@ -472,9 +483,17 @@ impl App {
                 if let Some(link) = &team.invite {
                     items.push(self.item("tui.team.copy_link", Action::Copy(link.clone())));
                 }
-                if let Some(Overview::Team { invites: true, .. }) = &team.overview {
-                    items.push(self.item("tui.team.invite", Action::AskInvite));
-                    items.push(self.item("tui.team.invite_open", Action::OpenInvite));
+                if let Some(Overview::Team {
+                    id,
+                    name,
+                    invites: true,
+                    ..
+                }) = &team.overview
+                {
+                    let (id, name) = (id.clone(), name.clone());
+                    let shown = ShownTeam { id, name };
+                    items.push(self.item("tui.team.invite", Action::AskInvite(shown.clone())));
+                    items.push(self.item("tui.team.invite_open", Action::OpenInvite(shown)));
                 }
                 if let Some(Overview::Team { others, .. } | Overview::Choose { teams: others }) =
                     &team.overview
@@ -511,6 +530,7 @@ mod tests {
 
     use super::*;
     use crate::messages::LANGUAGES;
+    use crate::team::Change;
 
     const AREA: Rect = Rect {
         x: 0,
@@ -527,6 +547,64 @@ mod tests {
 
     fn offers(app: &App) -> Vec<Action> {
         app.team_items().into_iter().map(|i| i.action).collect()
+    }
+
+    /// Only the last link would be shown, and the first stay valid.
+    #[test]
+    fn one_change_to_the_team_at_a_time() {
+        let mut app = app();
+        let (id, name) = ("t1".to_owned(), "Atlas".to_owned());
+        let shown = ShownTeam { id, name };
+        let link = Action::OpenInvite(shown);
+        let asked = |effects: &[Effect]| {
+            let asks = |e: &&Effect| matches!(e, Effect::ChangeTeam(_));
+            effects.iter().filter(asks).count()
+        };
+        let mut effects = Vec::new();
+        app.open_page(Page::Team, &mut Vec::new());
+        app.act(link.clone(), AREA, &mut effects);
+        app.act(link.clone(), AREA, &mut effects);
+        app.act(Action::UseTeam("t2".into()), AREA, &mut effects);
+        assert_eq!(asked(&effects), 1, "{effects:?}");
+        // What was typed meanwhile is not lost.
+        app.act(Action::AskTeamName, AREA, &mut effects);
+        assert_eq!(asked(&app.on_keys(b"Deneme\r", AREA)), 0);
+        let Some(Overlay::Input(input)) = &app.overlay else {
+            panic!("{:?}", app.overlay)
+        };
+        assert_eq!(input.value(), "Deneme");
+        assert!(input.error.as_ref().unwrap().contains("still on its way"));
+        app.team.changing = false;
+        assert_eq!(asked(&app.on_keys(b"\r", AREA)), 1);
+    }
+
+    /// The rows about updates come when the service has answered, before the last one.
+    #[test]
+    fn the_chosen_row_of_a_window_stays_when_others_come() {
+        let mut app = app();
+        app.installed = Some(Vec::new());
+        app.open_page(Page::Settings, &mut Vec::new());
+        let Some(Overlay::Form(form)) = &mut app.overlay else {
+            panic!("no settings")
+        };
+        form.selected = form.rows.len() - 1;
+        assert_eq!(form.rows[form.selected].does, Does::Button(Action::Dismiss));
+        let rows = form.rows.len();
+        app.a_while_later(AREA);
+        let view = weavr_client::UpdateView {
+            automatic: true,
+            running: "0.1.0+aaaaaaa".into(),
+            ..Default::default()
+        };
+        app.updates_told(super::super::updates::UpdateAsk::See, Ok(view));
+        let Some(Overlay::Form(form)) = &app.overlay else {
+            panic!("no settings")
+        };
+        assert!(form.rows.len() > rows);
+        assert_eq!(form.rows[form.selected].does, Does::Button(Action::Dismiss));
+        // And it does at once what it did before.
+        app.on_keys(b"\r", AREA);
+        assert!(app.overlay.is_none());
     }
 
     #[test]
@@ -549,6 +627,7 @@ mod tests {
         app.on_keys(b"\x02t\x1b[B\r", AREA);
         app.on_keys(b"weavr.ornek.test\r", AREA);
         assert_eq!(app.team.server, "https://weavr.ornek.test");
+        app.a_while_later(AREA);
         assert_eq!(
             app.on_keys(b"\r", AREA),
             vec![Effect::Connect {
@@ -593,16 +672,48 @@ mod tests {
             members: vec![("elif".into(), "member".into())],
             others: vec![("t2".into(), "Öteki".into())],
         };
+        let invites = |app: &App| {
+            let asks = |a: &Action| matches!(a, Action::AskInvite(_) | Action::OpenInvite(_));
+            offers(app).iter().filter(|a| asks(a)).count()
+        };
         app.team.overview = Some(team(false));
-        assert!(!offers(&app).contains(&Action::AskInvite));
+        assert_eq!(invites(&app), 0);
         assert!(offers(&app).contains(&Action::UseTeam("t2".into())));
         assert_eq!(app.team_label(), "○ Ödeme");
         app.team.link = Some(LinkState::Connected { since_ms: 0 });
         app.team.overview = Some(team(true));
-        assert!(offers(&app).contains(&Action::AskInvite));
+        assert_eq!(invites(&app), 2);
         assert_eq!(app.team_label(), "● Ödeme");
         app.team.link = Some(LinkState::Removed);
         assert_eq!(offers(&app)[0], Action::Connect, "removed: connect again");
+    }
+
+    /// While a login is typed, another window may change the active team.
+    #[test]
+    fn an_invite_goes_to_the_team_shown_when_it_was_begun() {
+        let mut app = app();
+        app.team.account = Some(("elif".into(), "https://ornek.test".into()));
+        let team = |id: &str, name: &str| Overview::Team {
+            id: id.into(),
+            name: name.into(),
+            invites: true,
+            members: Vec::new(),
+            others: Vec::new(),
+        };
+        app.team.overview = Some(team("t1", "Atlas"));
+        let mut effects = Vec::new();
+        let begin = offers(&app)
+            .into_iter()
+            .find(|a| matches!(a, Action::AskInvite(_)));
+        app.act(begin.unwrap(), AREA, &mut effects);
+        app.team.overview = Some(team("t2", "Deneme"));
+        let team = ShownTeam {
+            id: "t1".into(),
+            name: "Atlas".into(),
+        };
+        let login = Some("@deniz".into());
+        let invite = Effect::ChangeTeam(Change::Invite { team, login });
+        assert!(app.on_keys(b"deniz\r", AREA).contains(&invite));
     }
 
     fn form(app: &App) -> &Form {
@@ -686,6 +797,7 @@ mod tests {
         assert_eq!(app.theme.id, "weavr");
         // The arrows in the settings still go one by one.
         app.overlay = None;
+        app.a_while_later(AREA);
         app.on_keys(b"\x02s\x1b[C", AREA);
         assert_eq!(app.settings.theme.as_deref(), Some("light"));
     }
@@ -748,6 +860,7 @@ mod tests {
         }
         app.skill = vec![place(State::Missing)];
         app.open_page(Page::Integrations, &mut Vec::new());
+        app.a_while_later(AREA);
         assert_eq!(
             app.on_keys(b"\r", AREA),
             vec![Effect::Skill { install: true }]
@@ -776,6 +889,7 @@ mod tests {
         let mut app = app();
         app.installed = Some(Vec::new());
         app.open_page(Page::Settings, &mut Vec::new());
+        app.a_while_later(AREA);
         let effects = app.on_keys(b"\x1b[C\x1b[C\x1b[C", AREA);
         assert_eq!(effects, vec![Effect::SaveSettings; 3]);
         assert_eq!(app.theme.id, "night");

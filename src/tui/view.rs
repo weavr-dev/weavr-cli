@@ -515,7 +515,7 @@ mod tests {
         let mut app = one_session_app();
         app.on_keys(b"\x02X", WHOLE);
         let text = screen_text(&app);
-        assert!(text.contains("Terminate api?"), "{text}");
+        assert!(text.contains("End the program in api?"), "{text}");
         assert!(text.contains("Keep it running"), "{text}");
     }
 
@@ -646,8 +646,8 @@ mod tests {
         assert!(lines[0].starts_with("≡ Weavr "), "no box around it: {text}");
         let left = |i: usize| lines[i].chars().take(22).collect::<String>();
         let find = |name: &str| (0..24).map(left).find(|l| l.contains(name)).unwrap();
-        assert!(find("ön-yüz").contains("▸") && find("ön-yüz").contains(" 1"));
-        assert!(!find("sunucu").contains("▸") && find("sunucu").contains(" 3"));
+        assert!(find("ön-yüz").contains("►") && find("ön-yüz").contains(" 1"));
+        assert!(!find("sunucu").contains("►") && find("sunucu").contains(" 3"));
         assert!(!find("[+ Workspace]").is_empty());
     }
 

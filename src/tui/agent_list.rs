@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(
             rows[1..10],
             [
-                "▸ arayüz          … 2 ",
+                "► arayüz          … 2 ",
                 "› & api             1 ",
                 "    ├─ $ Derleme izle ",
                 "    ├─ » Kod oku      ",

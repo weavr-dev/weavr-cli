@@ -67,7 +67,7 @@ pub use connection::{
     BUILD, ConnectError, Connection, built_at, connect, other_build, read_control, send_control,
     shutdown,
 };
-pub use grants::{Held, grants_file, held_grants};
+pub use grants::{Held, grants_file, held_grants, question_ends};
 pub use messages::{
     AgentAnswer, AgentView, Asker, CONTRACT, DaemonFile, FeatureView, LinkState, PROTOCOL,
     PairCode, PairState, RelayError, RemoteBrowser, RemoteConnected, RemoteCut, RemoteStatus,
