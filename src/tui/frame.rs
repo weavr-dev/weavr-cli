@@ -179,6 +179,7 @@ impl App {
             (None, Some((title, _))) if !title.is_empty() => title,
             (None, None) if finding => texts.get("tui.find.name"),
             _ if self.prefix_armed() => texts.get("tui.status.armed"),
+            (_, None) if self.begun.gone => texts.get("tui.status.line_gone"),
             (Some(notice), None) => self.notice_text(notice),
             _ => {
                 let parts = self.situation(named, space);
@@ -259,6 +260,7 @@ impl App {
         let mut said = self.questions.waiting() > 0;
         let others = [
             (self.unread_text(), Target::Answers),
+            (self.answering_text(), Target::Answering),
             (self.wanting_text(), Target::Do(TuiCommand::Attention)),
         ];
         for (text, target) in others {
@@ -617,7 +619,7 @@ mod tests {
         app.on_keys(b"\x02x", whole(120));
         let screen = rows(&app, (120, 24));
         assert!(screen[23].contains("· 2 running"), "{}", screen[23]);
-        let open = screen.iter().find(|r| r.starts_with('▸')).unwrap();
+        let open = screen.iter().find(|r| r.starts_with('►')).unwrap();
         let column: String = open.chars().take(28).collect();
         assert!(column.trim_end().ends_with(" 2"), "{column}");
     }

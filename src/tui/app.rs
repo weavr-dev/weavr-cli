@@ -13,6 +13,7 @@ use weavr_types::{
 };
 
 use super::asking::Asking;
+use super::begun::Begun;
 use super::browsers::Browsers;
 use super::ended::{Again, Endings};
 use super::find::HISTORY_LINES;
@@ -21,6 +22,7 @@ use super::hits::{self, Labels, Target};
 use super::keys::{KeyInput, KeyParser, MouseButton, MouseEvent, MouseKind, TuiCommand};
 use super::keysheet::{HelpAt, add_keys};
 use super::launch::{What, Where};
+use super::meant::Meant;
 use super::overlay::Page;
 use super::overlay::{self, Action, Input, Item, Outcome, Overlay, Panel, Purpose};
 use super::panels::TeamState;
@@ -29,7 +31,7 @@ use super::shares::Shares;
 use super::sharing::ShareForm;
 use super::shown::{Alone, NAMES_FROM, Shown};
 use super::theme::{self, AUTO, Colours, Theme};
-use super::toasts::Toasts;
+use super::toasts::{Opens, Toasts};
 use super::tree::{Elsewhere, sidebar_width};
 use super::watch::{Mark, Watch};
 use super::welcome::Welcome;
@@ -63,6 +65,8 @@ pub struct PaneSession {
     pub(super) opened: bool,
     /// `Some(code)` once the process ended.
     pub ended: Option<Option<i32>>,
+    /// The service has no last screen of it any more.
+    pub(super) screen_gone: bool,
 }
 
 /// What the interface asks its caller to do.
@@ -364,6 +368,8 @@ pub struct App {
     clicks: Option<(std::time::Instant, (u16, u16), u8)>,
     /// When the mouse report being handled arrived.
     pub(super) event_time: std::time::Instant,
+    pub(super) meant: Meant,
+    pub(super) begun: Begun,
     /// When the escape sequence waiting in the key parser started waiting.
     escape_since: Option<std::time::Instant>,
     /// Running sessions of this folder started elsewhere: listed, but attached (and so
@@ -421,7 +427,7 @@ pub(crate) fn view_rect(r: weavr_types::Rect) -> Rect {
     }
 }
 
-fn leaf_session(node: &PaneNode, target: PaneId) -> Option<Option<&SessionId>> {
+pub(super) fn leaf_session(node: &PaneNode, target: PaneId) -> Option<Option<&SessionId>> {
     match node {
         PaneNode::Leaf { pane, session } => (*pane == target).then_some(session.as_ref()),
         PaneNode::Split { first, second, .. } => {
@@ -623,6 +629,8 @@ impl App {
             drag: None,
             clicks: None,
             event_time: std::time::Instant::now(),
+            meant: Meant::default(),
+            begun: Begun::default(),
             escape_since: None,
             unattached: Vec::new(),
             synced: false,
@@ -683,6 +691,18 @@ impl App {
         self.overlay = None;
         let known = std::mem::take(&mut self.workspaces);
         self.set_workspaces(known);
+    }
+
+    /// The same workspace with the tabs as somebody else left them. What is being written or read
+    /// stays open, or the rest of it would be typed into a terminal; a menu is about the old tabs.
+    pub(super) fn follow(&mut self, layout: Layout) {
+        let page = self.page().is_some();
+        let open = self.overlay.take().filter(|open| match open {
+            Overlay::Input(input) => !matches!(input.purpose, Purpose::TabName(_)),
+            _ => page,
+        });
+        self.stay_in(layout);
+        self.overlay = open;
     }
 
     /// Replaces the workspace list. The open workspace stays in it even if `list` lacks it.
@@ -766,6 +786,7 @@ impl App {
                 parser,
                 opened: true,
                 ended: None,
+                screen_gone: false,
             },
         );
     }
@@ -787,6 +808,8 @@ impl App {
             self.feed(id, bytes);
             return;
         }
+        // An empty screen that is there comes with the bytes that clear it.
+        session.screen_gone = session.ended.is_some() && bytes.is_empty();
         let (rows, cols) = session.parser.screen().size();
         session.parser = vt100::Parser::new(rows, cols, HISTORY_LINES);
         session.parser.process(bytes);
@@ -866,6 +889,7 @@ impl App {
     /// `on_keys` for bytes read at `now`: mouse reports in them are timed by their arrival, so
     /// a slow effect does not turn a double click into two single clicks (F-16).
     pub fn on_keys_at(&mut self, bytes: &[u8], area: Rect, now: std::time::Instant) -> Vec<Effect> {
+        self.input_at(area, now);
         let inputs = self.keys.feed(bytes);
         self.escape_since = if self.keys.has_pending() {
             self.escape_since.or(Some(now))
@@ -896,6 +920,7 @@ impl App {
         let any = !typed.is_empty();
         if any {
             effects.extend(self.on_typed(&typed, area));
+            self.input_done(area, None);
         }
         self.note_prefix(now, any);
         self.show_colours();
@@ -952,6 +977,10 @@ impl App {
                         if key == overlay::Key::Enter && effects.iter().any(completing) {
                             continue;
                         }
+                        if !self.key_is_meant(key, area) {
+                            continue;
+                        }
+                        let Some(open) = &mut self.overlay else { break };
                         let outcome = open.key(key, windows);
                         self.on_outcome(outcome, area, &mut effects);
                     }
@@ -967,14 +996,27 @@ impl App {
                 other => other,
             };
             match input {
+                // Pressed for a window that closed by itself in that moment.
+                KeyInput::Forward(bytes) if bytes == b"\r" && self.enter_is_late() => {}
+                KeyInput::Forward(bytes) if self.goes_nowhere(&bytes) => {}
                 KeyInput::Forward(bytes) => {
+                    match bytes.iter().all(|b| *b == b'\r') {
+                        true if !self.enter_is_meant() => continue,
+                        true => {}
+                        false => self.another_key(),
+                    }
                     let Some(pane) = self.focused_pane() else {
                         self.typed_on_empty(&bytes, &mut effects);
                         continue;
                     };
                     match self.session_in(pane) {
+                        None if self.made.contains(&pane) => self.type_early(pane, &bytes),
                         None => self.typed_on_empty(&bytes, &mut effects),
                         Some(_) => {
+                            let ended = self.ended_in(pane).is_some();
+                            if ended && self.ends_a_rest(&bytes) {
+                                continue;
+                            }
                             if bytes == b"\r" && self.enter_on_ended(pane, &mut effects) {
                                 continue;
                             }
@@ -985,6 +1027,7 @@ impl App {
                                     s.parser.screen_mut().set_scrollback(0);
                                 }
                                 self.agents.looked_at(session.as_str());
+                                self.line_goes_on(&session, &bytes);
                                 effects.push(Effect::Input { session, bytes });
                             }
                         }
@@ -1006,6 +1049,8 @@ impl App {
 
     pub(super) fn command(&mut self, command: TuiCommand, area: Rect, effects: &mut Vec<Effect>) {
         self.welcomed(effects);
+        self.line_is_left();
+        self.another_key();
         let focus = self.focused_pane();
         match command {
             TuiCommand::Detach => effects.push(Effect::Quit),
@@ -1344,8 +1389,17 @@ impl App {
         })
     }
 
-    /// Shows `text` in a window until it is closed.
+    /// Says why something was not done. Nothing opens over a terminal or a field by itself: what
+    /// is typed next would go there. Then it is a message, and a click shows all of it.
     pub fn tell(&mut self, text: String) {
+        match &self.overlay {
+            None | Some(Overlay::Input(_)) => self.say_to_open(Opens::Text(text.clone()), text),
+            Some(_) => self.show_text(text),
+        }
+    }
+
+    /// Shows `text` in a window until it is closed.
+    pub(super) fn show_text(&mut self, text: String) {
         self.overlay = Some(Overlay::Panel(Panel {
             title: "Weavr".to_owned(),
             lines: vec![text],
@@ -1526,6 +1580,7 @@ impl App {
                 // Only what the person was asked about: the tabs may have changed meanwhile.
                 if self.running_in_tab(index) == sessions {
                     for session in sessions {
+                        self.line_is_given_up(&session);
                         self.endings.wanted(&session);
                         effects.push(Effect::Terminate { session });
                     }
@@ -1534,6 +1589,7 @@ impl App {
                 }
             }
             Action::Terminate(session) => {
+                self.line_is_given_up(&session);
                 self.endings.wanted(&session);
                 effects.push(Effect::Terminate { session });
             }
@@ -1575,11 +1631,13 @@ impl App {
                 self.ask_text("server", Purpose::Server, &server);
             }
             Action::LoadTeam => effects.push(Effect::LoadTeam),
-            Action::UseTeam(id) => effects.push(Effect::ChangeTeam(Change::Use(id))),
+            Action::UseTeam(id) => self.ask_change(Change::Use(id), effects),
             Action::AskTeamName => self.ask_text("team", Purpose::TeamName, ""),
             Action::AskJoinCode => self.ask_text("join", Purpose::JoinCode, ""),
-            Action::AskInvite => self.ask_text("invite", Purpose::InviteLogin, "@"),
-            Action::OpenInvite => effects.push(Effect::ChangeTeam(Change::Invite(None))),
+            Action::AskInvite(team) => self.ask_text("invite", Purpose::InviteLogin(team), "@"),
+            Action::OpenInvite(team) => {
+                self.ask_change(Change::Invite { team, login: None }, effects);
+            }
             Action::SetTheme(id) => {
                 self.shown_theme = None;
                 self.settings.theme = Some(id.to_owned());
@@ -1594,9 +1652,16 @@ impl App {
                 effects.push(Effect::Decide { id, decision });
             }
             Action::AskTeammate(share) => self.ask_teammate(share, ""),
+            Action::OpenUnsent(key) => self.open_unsent(key),
             Action::ReadAnswer(id) => self.read_answer(id, effects),
             Action::TakeBack(id) => effects.push(Effect::TakeBack { id }),
-            Action::OwnAnswer(id) => self.ask_text("answer", Purpose::OwnAnswer(id), ""),
+            Action::OwnAnswer(id) => {
+                let title = match self.questions.get(&id) {
+                    Some(q) => self.texts.fmt("tui.input.answer_to", &[("login", &q.from)]),
+                    None => self.texts.get("tui.input.answer"),
+                };
+                self.ask_text_titled("answer", title, Purpose::OwnAnswer(id), "");
+            }
             Action::Later(id) => self.questions.put_aside(&id, self.event_time),
             Action::OpenShare(places) => self.open_share(places, effects),
             Action::Choose(choice) => self.share_choose(choice, effects),
@@ -1621,6 +1686,7 @@ impl App {
                 effects.push(Effect::SaveSettings);
             }
             Action::MouseHelp => self.open_mouse_help(),
+            Action::FontHelp => self.show_text(self.texts.get("tui.font.how")),
             Action::ToggleF1 => {
                 self.settings.f1_to_programs = !self.settings.f1_to_programs;
                 effects.push(Effect::SaveSettings);
@@ -1635,9 +1701,20 @@ impl App {
 
     /// Asks for a change to the team and goes back to its window, which shows the result.
     fn change_team(&mut self, change: Change, effects: &mut Vec<Effect>) {
+        if self.team.changing {
+            self.input_error(self.texts.get("tui.team.changing"));
+            return;
+        }
         self.team.busy = true;
         self.open_page(Page::Team, effects);
-        effects.push(Effect::ChangeTeam(change));
+        self.ask_change(change, effects);
+    }
+
+    /// One at a time: of two links, only the last would be shown.
+    fn ask_change(&mut self, change: Change, effects: &mut Vec<Effect>) {
+        if !std::mem::replace(&mut self.team.changing, true) {
+            effects.push(Effect::ChangeTeam(change));
+        }
     }
 
     /// Takes the value of a text field; a value that cannot be used keeps the field open.
@@ -1688,7 +1765,7 @@ impl App {
             Purpose::Server
             | Purpose::TeamName
             | Purpose::JoinCode
-            | Purpose::InviteLogin
+            | Purpose::InviteLogin(_)
             | Purpose::OwnAnswer(_)
             | Purpose::Ask(_)
                 if text.trim_start_matches('@').is_empty() =>
@@ -1713,8 +1790,9 @@ impl App {
             Purpose::Ask(share) => self.send_question(*share, text, effects),
             Purpose::TeamName => return self.change_team(Change::Create(text), effects),
             Purpose::JoinCode => return self.change_team(Change::Join(text), effects),
-            Purpose::InviteLogin => {
-                return self.change_team(Change::Invite(Some(text)), effects);
+            Purpose::InviteLogin(team) => {
+                let login = Some(text);
+                return self.change_team(Change::Invite { team, login }, effects);
             }
         }
         self.overlay = None;
@@ -1741,6 +1819,7 @@ impl App {
         if let Some(s) = self.sessions.get_mut(session) {
             s.parser.screen_mut().set_scrollback(0);
         }
+        self.line_goes_on(session, text.as_bytes());
         self.paste_bytes(session, text)
     }
 
@@ -1757,7 +1836,9 @@ impl App {
         if inputs.is_empty() {
             return Vec::new();
         }
+        self.input_at(area, std::time::Instant::now());
         let effects = self.on_typed(&inputs, area);
+        self.input_done(area, None);
         self.show_colours();
         effects
     }
@@ -1824,9 +1905,16 @@ impl App {
 
     /// Shows a running session that no pane shows in a tab of its own and focuses it.
     pub(super) fn bring_back(&mut self, id: SessionId, effects: &mut Vec<Effect>) {
+        let pane = self.empty_tab();
+        self.show_in(pane, id, effects);
+    }
+
+    /// The pane of a new tab, which is in front.
+    pub(super) fn empty_tab(&mut self) -> PaneId {
         let name = (self.layout.tabs.len() + 1).to_string();
         let pane = self.layout.new_tab(&name);
-        self.show_in(pane, id, effects);
+        self.focus(pane);
+        pane
     }
 
     /// Shows a session that no pane shows in `pane`.
@@ -1857,7 +1945,8 @@ impl App {
     pub fn sync_running(&mut self, running: Vec<(SessionId, String)>) -> Vec<Effect> {
         self.sync_unattached(running);
         let opening = !std::mem::replace(&mut self.synced, true);
-        let busy = self.typed_at.is_some_and(|at| at.elapsed() < TYPING);
+        let recent = self.typed_at.is_some_and(|at| at.elapsed() < TYPING);
+        let busy = recent || self.is_within_a_line();
         let front = !(opening || busy || self.overlay.is_some());
         let mut effects = Vec::new();
         let (known, new): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unattached)
@@ -2064,6 +2153,21 @@ impl App {
         {
             return effects;
         }
+        self.input_at(area, now);
+        let press = matches!(event.kind, MouseKind::Press(_)).then_some((event.col, event.row));
+        if press.is_some_and(|at| !self.press_is_meant(area, at)) {
+            return effects;
+        }
+        if press.is_some() {
+            self.line_is_left();
+        }
+        let effects = self.on_meant_mouse(event, area);
+        self.input_done(area, press);
+        effects
+    }
+
+    fn on_meant_mouse(&mut self, event: MouseEvent, area: Rect) -> Vec<Effect> {
+        let mut effects = Vec::new();
         let windows = self.window_area(area);
         let at = (event.col, event.row);
         if let MouseKind::Press(button) = event.kind
@@ -2075,7 +2179,8 @@ impl App {
         if event.kind == MouseKind::Press(MouseButton::Left)
             && let Some(key) = self.hint_at(area, at)
         {
-            return self.on_typed(&[key.typed()], area);
+            let key = self.press_hint(key);
+            return self.on_typed(&key, area);
         }
         if self.help {
             match event.kind {
@@ -2351,6 +2456,11 @@ impl App {
             Target::Press(_) => return,
             Target::Updates => {
                 self.open_updates(effects);
+                return;
+            }
+            Target::Answering => {
+                let id = self.questions.answering().map(|q| q.id.clone());
+                self.read_question(id.as_deref());
                 return;
             }
             Target::Answers => {
@@ -2681,6 +2791,11 @@ mod tests {
             let rect = found.unwrap_or_else(|| panic!("no {key:?}")).0;
             (rect.x + rect.width - 1, rect.y)
         };
+        let press_hint = |app: &mut App, key| {
+            let (x, y) = hint(app, key);
+            app.a_while_later(AREA);
+            app.on_mouse(press(x, y), AREA)
+        };
         let renaming = || {
             let mut app = app_with_one_session();
             app.on_keys(b"\x02r", AREA);
@@ -2688,23 +2803,19 @@ mod tests {
             app
         };
         let mut app = renaming();
-        let (x, y) = hint(&app, overlay::Key::Enter);
-        let effects = app.on_mouse(press(x, y), AREA);
+        let effects = press_hint(&mut app, overlay::Key::Enter);
         let named =
             |e: &Effect| matches!(e, Effect::RenameSession { alias, .. } if alias == "payments");
         assert!(effects.iter().any(named), "{effects:?}");
         let mut app = renaming();
-        let (x, y) = hint(&app, overlay::Key::Esc);
-        assert_eq!(app.on_mouse(press(x, y), AREA), []);
+        assert_eq!(press_hint(&mut app, overlay::Key::Esc), []);
         assert!(app.overlay.is_none(), "Esc closes it");
         // In a list, and in the help.
         app.on_keys(b"\x02w", AREA);
-        let (x, y) = hint(&app, overlay::Key::Esc);
-        app.on_mouse(press(x, y), AREA);
+        press_hint(&mut app, overlay::Key::Esc);
         assert!(app.overlay.is_none());
         app.on_keys(b"\x02?", AREA);
-        let (x, y) = hint(&app, overlay::Key::Char(' '));
-        app.on_mouse(press(x, y), AREA);
+        press_hint(&mut app, overlay::Key::Char(' '));
         assert!(!app.help && matches!(app.overlay, Some(Overlay::Palette(_))));
     }
 
@@ -3200,6 +3311,7 @@ mod tests {
         let index = index.unwrap_or_else(|| panic!("no {action:?} in {panel:?}"));
         let rects = panel.rects(AREA);
         let (col, row) = center(rects.items[index].0);
+        app.a_while_later(AREA);
         click(app, col, row)
     }
 
@@ -3275,6 +3387,7 @@ mod tests {
         assert_eq!(menu(&app).items[0].action, Action::Paste(sid('a')));
         // Its other clicks still reach it.
         app.overlay = None;
+        app.a_while_later(AREA);
         assert!(matches!(
             app.on_mouse(press(30, 6), AREA).as_slice(),
             [Effect::Input { .. }]
@@ -3530,6 +3643,7 @@ mod tests {
         app.on_mouse(ev(MouseKind::Press(MouseButton::Right), col, row), AREA);
         assert!(!has(&app));
         app.overlay = None;
+        app.a_while_later(AREA);
         with_workspaces(&mut app, &["C:/proje", "C:/web"]);
         app.on_mouse(ev(MouseKind::Press(MouseButton::Right), col, row), AREA);
         assert!(has(&app));
@@ -3563,6 +3677,7 @@ mod tests {
         assert!(effects.contains(&Effect::FindProjects), "{effects:?}");
         let projects = ["C:/kod/api", "C:/kod/web", "C:/proje"];
         app.projects_found(projects.map(PathBuf::from).to_vec(), None);
+        app.a_while_later(AREA);
     }
 
     #[test]
@@ -3634,6 +3749,7 @@ mod tests {
             let row = screen.iter().position(|l| l.contains(text)).unwrap();
             let col = screen[row].split(text).next().unwrap().chars().count();
             let press = ev(MouseKind::Press(MouseButton::Left), col as u16, row as u16);
+            app.a_while_later(AREA);
             app.on_mouse(press, AREA)
         };
         assert_eq!(click(&mut app, "shop-web"), vec![]);
@@ -4072,7 +4188,7 @@ mod tests {
 
         let (mut app, _, _) = split_app();
         app.sync_running(running(&[('a', "api")]));
-        app.tell("x".into());
+        app.show_text("x".into());
         app.sync_running(running(&[('a', "api"), ('c', "yeni")]));
         assert_eq!((app.layout.tabs.len(), app.layout.active_tab), (2, 0));
     }

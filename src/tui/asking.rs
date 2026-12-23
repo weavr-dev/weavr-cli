@@ -6,7 +6,9 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 use super::app::{App, Effect, Notice};
+use super::hits::{clip, width};
 use super::overlay::{Action, Item, Page, Purpose};
+use super::unsent::AllUnsent;
 use crate::commands::{printable, text_field};
 use crate::inbox::{ending, printable_text, source_label, waiting};
 use crate::ipc::Request;
@@ -24,6 +26,8 @@ pub struct Asked {
     pub id: String,
     pub owner: String,
     pub alias: String,
+    /// The terminal that was asked; empty from a service that does not say it.
+    session_id: String,
     pub question: String,
     pub status: String,
     pub answer: String,
@@ -43,6 +47,7 @@ impl Asked {
             id: field("request_id"),
             owner: printable(&field("owner")),
             alias: printable(&field("alias")),
+            session_id: field("session_id"),
             question: printable_text(&field("question")),
             status: field("status"),
             answer: printable_text(&field("answer")),
@@ -53,8 +58,21 @@ impl Asked {
         }
     }
 
+    /// A teammate can have two terminals of one name, also on two computers.
     fn of(&self, share: &TeamShare) -> bool {
+        if !self.session_id.is_empty() {
+            return self.session_id == share.session_id;
+        }
         self.owner.eq_ignore_ascii_case(&share.owner) && self.alias == share.alias
+    }
+
+    fn answered(&self) -> bool {
+        self.status == "answered"
+    }
+
+    /// The sign of one that ended and that nobody has looked at.
+    fn ended_sign(&self) -> char {
+        if self.answered() { '✓' } else { '✗' }
     }
 
     fn target(&self) -> String {
@@ -75,6 +93,8 @@ pub struct Asking {
     /// Read in this window: a list made before the service heard of it says nothing new.
     read: HashSet<String>,
     reading: Option<String>,
+    /// Written here, and not sent.
+    pub(super) unsent: AllUnsent,
     /// The first list is how things already were.
     started: bool,
 }
@@ -84,9 +104,18 @@ impl Asking {
         self.list.iter().find(|a| a.id == id)
     }
 
-    /// How many ended and were not looked at.
+    /// How many ended, or could not be sent, and were not looked at.
     pub fn unread(&self) -> usize {
-        self.unread.len()
+        self.unread.len() + self.unsent.unseen()
+    }
+
+    /// How many of them have an answer.
+    pub fn unread_answers(&self) -> usize {
+        self.unread_ones().filter(|a| a.answered()).count()
+    }
+
+    fn unread_ones(&self) -> impl Iterator<Item = &Asked> {
+        self.unread.iter().filter_map(|id| self.get(id))
     }
 
     /// Takes the open and the unread ones from a list that says which they are, and returns
@@ -127,7 +156,8 @@ impl Asking {
 impl App {
     /// Opens the field for a question to the agent in `share`, with what was typed before.
     pub(super) fn ask_teammate(&mut self, share: TeamShare, typed: &str) {
-        let target = format!("@{}/{}", share.owner, share.alias);
+        self.asking.unsent.leave();
+        let target = self.share_name(&share);
         let no = match share.state.as_str() {
             _ if !share.asks => Some("tui.asked.only_seen"),
             "offline" => Some("tui.asked.offline"),
@@ -152,17 +182,17 @@ impl App {
         text: String,
         effects: &mut Vec<Effect>,
     ) {
+        self.asking.unsent.sending();
         effects.push(Effect::Ask { share, text });
     }
 
-    /// What came of sending: the question is on its way, or its text is there to try again.
+    /// What came of sending: the question is on its way, or its text is kept to try again.
     pub fn question_sent(&mut self, share: TeamShare, text: &str, result: Result<Value, String>) {
         match result {
             Ok(sent) => {
                 let sent = Asked::read(&sent);
-                let said = self
-                    .texts
-                    .fmt("tui.asked.sent", &[("target", &sent.target())]);
+                let name = self.asked_name(&sent);
+                let said = self.texts.fmt("tui.asked.sent", &[("target", &name)]);
                 let id = sent.id.clone();
                 self.asking.here.push(id.clone());
                 // However soon it ends now, that is news.
@@ -171,11 +201,7 @@ impl App {
                 self.asking.list.insert(0, sent);
                 self.say_asked(id, said);
             }
-            Err(reason) if self.overlay.is_none() => {
-                self.ask_teammate(share, text);
-                self.input_error(reason);
-            }
-            Err(reason) => self.say_failed(reason),
+            Err(reason) => self.keep_unsent(share, text, reason),
         }
     }
 
@@ -199,9 +225,14 @@ impl App {
             };
             let key = match asked.status.as_str() {
                 "answered" => "tui.asked.answered",
+                "declined" => "tui.asked.declined",
                 _ => "tui.asked.not_answered",
             };
-            let text = self.texts.fmt(key, &[("target", &asked.target())]);
+            let names = [
+                ("target", &*self.asked_name(asked)),
+                ("login", &asked.owner),
+            ];
+            let text = self.texts.fmt(key, &names);
             self.say_asked(id.clone(), text);
         }
         // Read somewhere else: nothing here still calls for it.
@@ -233,22 +264,37 @@ impl App {
 
     /// The answer nobody has read, or the list when there are several.
     pub(super) fn open_answers(&mut self, effects: &mut Vec<Effect>) {
-        match self.asking.unread.as_slice() {
-            [id] => self.read_answer(id.clone(), effects),
+        match (self.asking.unread.as_slice(), self.one_unsent()) {
+            ([], Some(key)) => self.open_unsent(key),
+            ([id], None) if self.asking.unsent.unseen() == 0 => {
+                self.read_answer(id.clone(), effects)
+            }
             _ => self.open_page(Page::Asked, effects),
         }
     }
 
-    /// What the status bar says of the answers nobody has read.
+    /// What the status bar says of the questions that ended and that nobody has looked at: the
+    /// answers, or else how those without one went, once no message says that any more.
     pub(super) fn unread_text(&self) -> Option<String> {
-        match self.asking.unread() {
-            0 => None,
-            1 => Some(self.texts.get("tui.status.answer")),
-            n => Some(
-                self.texts
-                    .fmt("tui.status.answers", &[("count", &n.to_string())]),
-            ),
+        let texts = &self.texts;
+        let counted = |key: &str, n: usize| texts.fmt(key, &[("count", &n.to_string())]);
+        let ended: Vec<&Asked> = self.asking.unread_ones().collect();
+        if self.asking.unread_answers() == 0
+            && let Some(unsent) = self.unsent_text()
+        {
+            return Some(unsent);
         }
+        Some(match (self.asking.unread_answers(), &ended[..]) {
+            (0, all) if all.iter().any(|a| self.tells_of(&a.id)) => return None,
+            (0, []) => return None,
+            (0, [no]) if no.status == "declined" => {
+                texts.fmt("tui.status.declined", &[("login", &no.owner)])
+            }
+            (0, [_]) => texts.get("tui.status.unanswered_one"),
+            (0, all) => counted("tui.status.unanswered", all.len()),
+            (1, _) => texts.get("tui.status.answer"),
+            (n, _) => counted("tui.status.answers", n),
+        })
     }
 
     fn reads(&self, id: &str) -> bool {
@@ -280,32 +326,74 @@ impl App {
             .or_else(|| open().map(|a| (a, false)))
     }
 
-    /// A teammate's terminal in the left column: `✓` once an answer is there, `?` while one is
-    /// awaited.
+    /// A teammate's terminal in the left column: `✓` once an answer is there, `✗` when there
+    /// will be none, `?` while one is awaited.
     pub(super) fn share_row(&self, share: &TeamShare) -> String {
         let label = App::team_share_label(share);
         let name = label.split_once(' ').map_or(&*label, |(_, name)| name);
+        if self.asking.unsent.unseen_to(share) {
+            return format!("✗ {name}");
+        }
         match self.asked_of(share) {
-            Some((_, true)) => format!("✓ {name}"),
+            Some((asked, true)) => format!("{} {name}", asked.ended_sign()),
             Some((_, false)) => format!("? {name}"),
             None => label,
         }
     }
 
-    /// A click on a teammate's terminal: the answer that came, the question that waits, or a
-    /// new one.
+    /// Whether a teammate shares two terminals of this name.
+    pub(super) fn has_namesake(&self, share: &TeamShare) -> bool {
+        let same =
+            |s: &&TeamShare| s.owner.eq_ignore_ascii_case(&share.owner) && s.alias == share.alias;
+        self.team_shares.iter().filter(same).count() > 1
+    }
+
+    /// A teammate's terminal by name, with its computer when there are two of that name.
+    pub(super) fn share_name(&self, share: &TeamShare) -> String {
+        match self.has_namesake(share) {
+            true => format!("@{}/{} · {}", share.owner, share.alias, share.device),
+            false => format!("@{}/{}", share.owner, share.alias),
+        }
+    }
+
+    fn asked_name(&self, asked: &Asked) -> String {
+        let share = self.team_shares.iter().find(|s| asked.of(s));
+        share.map_or_else(|| asked.target(), |share| self.share_name(share))
+    }
+
+    /// The row of a teammate's terminal in `room` columns. Of two with one name the computer
+    /// says more than the teammate's name, when there is no room for both.
+    pub(super) fn share_row_in(&self, share: &TeamShare, room: u16) -> String {
+        let row = self.share_row(share);
+        if !self.has_namesake(share) {
+            return clip(&row, room);
+        }
+        let full = format!("{row} · {}", share.device);
+        if width(&full) <= room {
+            return full;
+        }
+        let sign = row.split(' ').next().unwrap_or_default();
+        clip(&format!("{sign} {} · {}", share.alias, share.device), room)
+    }
+
+    /// A click on a teammate's terminal: the question that was not sent, the answer that came,
+    /// the question that waits, or a new one.
     pub(super) fn on_team_share(&mut self, index: usize, effects: &mut Vec<Effect>) {
         let Some(share) = self.team_shares.get(index).cloned() else {
             return;
         };
-        match self.asked_of(&share).map(|(a, _)| a.id.clone()) {
-            Some(id) => self.read_answer(id, effects),
-            None => self.ask_teammate(share, ""),
+        let unsent = self.asking.unsent.to(&share).map(|u| u.key);
+        let asked = self.asked_of(&share).map(|(a, _)| a.id.clone());
+        match (unsent, asked) {
+            (Some(key), _) if self.asking.unsent.unseen_to(&share) => self.open_unsent(key),
+            (_, Some(id)) => self.read_answer(id, effects),
+            (Some(key), None) => self.open_unsent(key),
+            (None, None) => self.ask_teammate(share, ""),
         }
     }
 
     pub(super) fn asked_lines(&self) -> Vec<String> {
-        let none = self.asking.list.is_empty();
+        let none = self.asking.list.is_empty() && self.asking.unsent.is_empty();
         let key = if none {
             "tui.asked.none"
         } else {
@@ -317,19 +405,20 @@ impl App {
     pub(super) fn asked_items(&self) -> Vec<Item> {
         let item = |a: &Asked| {
             let sign = match a.status.as_str() {
-                _ if self.asking.unread.contains(&a.id) => '✓',
+                _ if self.asking.unread.contains(&a.id) => a.ended_sign(),
                 status if waiting(status) => '?',
                 _ => ' ',
             };
             let state = self.texts.get(&format!("request_state.{}", a.status));
             let question = a.question.split_whitespace().collect::<Vec<_>>().join(" ");
-            let label = format!("{sign} {} · {state} · {question}", a.target());
+            let label = format!("{sign} {} · {state} · {question}", self.asked_name(a));
             Item::new(label, Action::ReadAnswer(a.id.clone()))
         };
         let list = self.asking.list.iter().take(LISTED).map(item);
         let shares = self.item("tui.asked.new", Action::OpenPage(Page::TeamShares));
         let close = self.item("tui.menu.close", Action::Dismiss);
-        list.chain([shares.apart(), close]).collect()
+        let unsent = self.unsent_items().into_iter();
+        unsent.chain(list).chain([shares.apart(), close]).collect()
     }
 
     /// The window of one question: what was asked, how it stands, and the answer.
@@ -378,7 +467,7 @@ impl App {
             items.push(self.item("tui.asked.again", Action::AskTeammate(share.clone())));
         }
         items.push(back);
-        (asked.target(), lines, items)
+        (self.asked_name(asked), lines, items)
     }
 }
 
@@ -416,7 +505,7 @@ mod tests {
             alias: alias.into(),
             device: "deniz-pc".into(),
             state: "idle".into(),
-            session_id: "ses_1".into(),
+            session_id: if alias == "api" { "ses_9" } else { "ses_1" }.into(),
             asks: true,
         }
     }
@@ -499,6 +588,67 @@ mod tests {
         assert!(shown.contains(&app.texts.get("tui.asked.again")), "{shown}");
     }
 
+    fn rows(app: &App) -> String {
+        let backend = ratatui::backend::TestBackend::new(AREA.width, AREA.height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let draw = |f: &mut ratatui::Frame<'_>| super::super::view::render(app, f);
+        terminal.draw(draw).unwrap();
+        let cells = terminal.backend().buffer().content().iter();
+        cells.map(|c| c.symbol()).collect()
+    }
+
+    /// A refusal is no answer: it is said as what it is, and nothing looks like one to read.
+    #[test]
+    fn a_question_that_was_declined_does_not_look_answered() {
+        for (language, bar) in [
+            ("en", "@deniz said no: Ctrl+B q"),
+            ("tr", "@deniz hayır dedi: Ctrl+B q"),
+        ] {
+            let mut app = app();
+            app.speak(crate::messages::Messages::for_language(language));
+            app.questions_asked(&json!([told("r1", "pending_approval", false, true)]));
+            let declined = told("r1", "declined", true, true);
+            assert!(app.questions_asked(&json!([declined.clone()])));
+            assert_eq!(app.share_row(&app.team_shares[0]), "✗ @deniz/payments");
+            let words = bar.replace(": Ctrl+B q", "");
+            let all = rows(&app);
+            assert!(!all.contains('✓') && all.contains('✗'), "{all}");
+            assert_eq!(all.matches(&words).count(), 1, "in one place: {all}");
+            // Its message is gone, and nobody looked: the bar goes on saying it.
+            app.forget_answer_toast("r1");
+            let all = rows(&app);
+            assert_eq!(all.matches(bar).count(), 1, "{all}");
+
+            // Beside answers, only those are counted as such.
+            let answered = told("r2", "answered", true, true);
+            app.questions_asked(&json!([answered, declined]));
+            let one = app.texts.get("tui.status.answer");
+            assert_eq!(app.unread_text(), Some(one));
+            app.open_page(Page::Asked, &mut Vec::new());
+            let shown = window(&app);
+            assert!(
+                shown.contains("✓ @deniz") && shown.contains("✗ @deniz"),
+                "{shown}"
+            );
+
+            // Looked at once, it calls for nothing any more.
+            let mut effects = Vec::new();
+            app.read_answer("r1".into(), &mut effects);
+            assert!(effects.contains(&Effect::AnswerRead { id: "r1".into() }));
+            app.read_answer("r2".into(), &mut effects);
+            assert_eq!(app.unread_text(), None);
+            assert_eq!(app.share_row(&app.team_shares[0]), "● @deniz/payments");
+        }
+        let mut app = app();
+        let gone = |id| told(id, "expired", true, true);
+        app.questions_asked(&json!([gone("r1"), gone("r2")]));
+        for id in ["r1", "r2"] {
+            app.forget_answer_toast(id);
+        }
+        let text = app.unread_text().unwrap();
+        assert_eq!(text, "2 questions got no answer: Ctrl+B q");
+    }
+
     /// As a service lists it that keeps what is unread.
     fn told(id: &str, status: &str, unread: bool, tell: bool) -> Value {
         let mut item = sent(id, status, (status == "answered").then_some("Port 8080"));
@@ -573,10 +723,10 @@ mod tests {
         app.questions_asked(&json!([told("r2", "declined", true, true), one]));
         assert_eq!(
             app.unread_text().as_deref(),
-            Some("2 answers to read: Ctrl+B q")
+            Some("1 answer to read: Ctrl+B q")
         );
         app.open_waiting(&mut Vec::new());
-        assert_eq!(window(&app).matches('✓').count(), 2, "{}", window(&app));
+        assert_eq!(window(&app).matches('✓').count(), 1, "{}", window(&app));
     }
 
     /// One that nobody ever ended, and one that an agent asked, point to nothing.
@@ -601,16 +751,41 @@ mod tests {
         assert!(window(&app).contains("@deniz/payments"));
     }
 
+    /// Two terminals of one name: the row, the answer and "Ask again" are about the one asked.
     #[test]
-    fn a_question_that_could_not_be_sent_is_there_to_try_again() {
+    fn of_two_terminals_with_one_name_the_one_that_was_asked_is_meant() {
         let mut app = app();
-        app.question_sent(
-            share("payments"),
-            "Which fields?",
-            Err("not connected".into()),
-        );
-        let effects = typed(&mut app, "");
-        assert!(matches!(&effects[..], [Effect::Ask { text, .. }] if text == "Which fields?"));
+        let laptop = TeamShare {
+            device: "deniz-laptop".into(),
+            session_id: "ses_2".into(),
+            ..share("payments")
+        };
+        app.team_shares = vec![share("payments"), laptop.clone()];
+        let mut asked = told("r1", "answered", true, true);
+        asked["session_id"] = json!("ses_2");
+        app.questions_asked(&json!([asked]));
+        let row = |app: &App, i: usize, room| app.share_row_in(&app.team_shares[i], room);
+        assert_eq!(row(&app, 0, 40), "● @deniz/payments · deniz-pc");
+        assert_eq!(row(&app, 1, 40), "✓ @deniz/payments · deniz-laptop");
+        assert_eq!(row(&app, 1, 25), "✓ payments · deniz-laptop");
+        app.on_team_share(1, &mut Vec::new());
+        assert!(window(&app).starts_with("@deniz/payments · deniz-laptop"));
+        let Some(Overlay::Panel(open)) = &app.overlay else {
+            panic!()
+        };
+        let again = open.items.iter().find_map(|i| match &i.action {
+            Action::AskTeammate(share) => Some(share.clone()),
+            _ => None,
+        });
+        assert_eq!(again.as_ref(), Some(&laptop));
+        app.on_team_share(0, &mut Vec::new());
+        let Some(Overlay::Input(input)) = &app.overlay else {
+            panic!("the other one was not asked: {:?}", app.overlay)
+        };
+        assert!(input.title.ends_with("deniz-pc"), "{}", input.title);
+        // One name, one computer: nothing more is said.
+        app.team_shares.truncate(1);
+        assert_eq!(row(&app, 0, 40), "● @deniz/payments");
     }
 
     /// It can be asked all the same: its owner answers, or opens an agent there.

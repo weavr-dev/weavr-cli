@@ -484,9 +484,7 @@ pub(crate) fn core_failure(m: &Messages, target: &str, e: CoreError) -> Failure 
             EXIT_UNREACHABLE,
             m.fmt("error.not_found", &[("target", target)]),
         ),
-        CoreError::Ambiguous(_) => {
-            failure(EXIT_USAGE, m.fmt("error.ambiguous", &[("target", target)]))
-        }
+        CoreError::Ambiguous(candidates) => ambiguous(m, target, &candidates),
         CoreError::Answering => failure(EXIT_REFUSED, m.get("error.answering_question")),
         CoreError::NoAgent(session) => failure(
             EXIT_UNREACHABLE,
@@ -721,6 +719,22 @@ pub(crate) fn start_failure(m: &Messages, code: &str, program: &str, folder: &Pa
     }
 }
 
+/// The sessions a name could mean, one on a line.
+fn listed(candidates: &[SessionView]) -> String {
+    let line = |(i, s): (usize, &SessionView)| {
+        let (number, workspace) = (i + 1, s.workspace.display());
+        format!("  {number}. {}  {}  {workspace}", s.alias, s.id)
+    };
+    let lines: Vec<String> = candidates.iter().enumerate().map(line).collect();
+    lines.join("\n")
+}
+
+/// Several sessions match where nobody can be asked which: refused, with their ids.
+pub(crate) fn ambiguous(m: &Messages, target: &str, candidates: &[SessionView]) -> Failure {
+    let message = m.fmt("error.ambiguous", &[("target", target)]);
+    failure(EXIT_USAGE, format!("{message}\n{}", listed(candidates)))
+}
+
 /// Finds one running session; asks which one when several match (K-7).
 pub(crate) async fn resolve_target(
     conn: &mut Connection,
@@ -742,27 +756,10 @@ pub(crate) async fn resolve_target(
             m.fmt("error.not_found", &[("target", target)]),
         )),
         Response::Ambiguous { candidates } => {
-            let lines: Vec<String> = candidates
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    format!(
-                        "  {}. {}  {}  {}",
-                        i + 1,
-                        s.alias,
-                        s.id,
-                        s.workspace.display()
-                    )
-                })
-                .collect();
             if !interactive() {
-                let message = m.fmt("error.ambiguous", &[("target", target)]);
-                return Err(failure(
-                    EXIT_USAGE,
-                    format!("{message}\n{}", lines.join("\n")),
-                ));
+                return Err(ambiguous(m, target, &candidates));
             }
-            eprintln!("{}", lines.join("\n"));
+            eprintln!("{}", listed(&candidates));
             let count = candidates.len().to_string();
             let answer = ask(&m.fmt("prompt.choose", &[("target", target), ("count", &count)]));
             answer

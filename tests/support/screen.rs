@@ -58,7 +58,9 @@ pub fn find(screen: &str, text: &str) -> Option<(u16, u16)> {
     })
 }
 
+/// Clicks `text` as a person does: a window that has just changed takes no press yet.
 pub fn click_text(view: &Terminal, text: &str) {
+    std::thread::sleep(Duration::from_millis(600));
     let (col, row) = find(&view.screen_text(), text)
         .unwrap_or_else(|| panic!("no {text:?} in:\n{}", view.screen_text()));
     view.write_input(&click_at(col + 1, row)).unwrap();

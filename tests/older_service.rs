@@ -178,6 +178,19 @@ async fn a_share_is_ended_through_the_older_service() {
     assert!(asked.iter().any(|r| r["type"] == "Revoke"));
 }
 
+/// It cannot be asked who is in which team: the relay chooses, or refuses, as it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_is_made_through_the_older_service() {
+    let home = Arc::new(TestHome::new());
+    with_account(&home);
+    let asked = older_service(&home);
+    let out = run(&home, &["grant", "@deniz", "api", "--ask", "--yes"]).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let asked = asked.lock().unwrap();
+    let grant = asked.iter().find(|r| r["type"] == "Grant").unwrap();
+    assert!(grant["team"].is_null(), "{grant}");
+}
+
 /// Told on a terminal, where a person reads it: that the service is older, not merely another
 /// build of the same.
 #[tokio::test(flavor = "multi_thread")]

@@ -248,6 +248,7 @@ fn the_menu_of_the_pane_opens_addresses_too() {
     mouse(&mut app, MouseKind::Press(MouseButton::Right), (1, 4), 0);
     assert_eq!(offered(&app), ["https://example.com/2"]);
     app.overlay = None;
+    app.a_while_later(AREA);
     mouse(&mut app, MouseKind::Press(MouseButton::Right), (9, 4), 0);
     let last = ["4", "3", "2"].map(|n| format!("https://example.com/{n}"));
     assert_eq!(offered(&app), last);

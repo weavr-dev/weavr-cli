@@ -158,7 +158,8 @@ impl App {
     }
 
     /// How many terminals elsewhere wait, failed or have finished, with the more pressing sign.
-    /// An answer that nobody has read counts with those that finished.
+    /// An answer that nobody has read counts with those that finished, a question that got none
+    /// with those that failed.
     fn elsewhere(&self) -> Option<(usize, Mark)> {
         let here = self.terminal_in_focus().cloned();
         let all = self.terminals();
@@ -168,7 +169,8 @@ impl App {
             .into_iter()
             .find_map(|mark| {
                 let answers = match mark {
-                    Mark::Done => self.asking.unread(),
+                    Mark::Done => self.asking.unread_answers(),
+                    Mark::Failed => self.asking.unread() - self.asking.unread_answers(),
                     _ => 0,
                 };
                 let count = marks.iter().filter(|m| **m == mark).count() + answers;

@@ -78,6 +78,17 @@ impl Held {
     }
 }
 
+/// When a teammate's question can no longer be answered: at its own end `expires_ms` (0: not
+/// known), or before that with the grant `grant_id` it came by. 0 when neither is known.
+pub fn question_ends(expires_ms: i64, grant_id: &str, grants: &[Held]) -> i64 {
+    let grant = grants.iter().find(|g| g.id == grant_id && !g.unlimited);
+    let end = grant.and_then(|g| weavr_types::ms_of_iso8601(g.expires_at.as_deref()?));
+    match (expires_ms, end) {
+        (0, end) => end.unwrap_or(0),
+        (own, end) => end.map_or(own, |end| end.min(own)),
+    }
+}
+
 /// The device's copy of the grants it made (D-8). An entry it cannot read grants nothing.
 pub fn held_grants(paths: &StatePaths) -> Vec<Held> {
     let entries: Vec<Value> = std::fs::read(grants_file(paths))
@@ -88,4 +99,36 @@ pub fn held_grants(paths: &StatePaths) -> Vec<Held> {
         .into_iter()
         .filter_map(|e| serde_json::from_value(e).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    #[test]
+    fn a_question_ends_with_its_grant_or_before() {
+        let held = |id: &str, end: Option<&str>| -> Held {
+            serde_json::from_value(serde_json::json!({"id": id, "session_id": "ses_1",
+                "expires_at": end, "unlimited": end.is_none(), "capabilities": ["ask"]}))
+            .unwrap()
+        };
+        let grants = [
+            held("hour", Some("1970-01-01T01:00:00Z")),
+            held("ever", None),
+            held("odd", Some("soon")),
+        ];
+        const HOUR: i64 = 3_600_000;
+        for (own, grant, end) in [
+            (24 * HOUR, "hour", HOUR),
+            (HOUR / 2, "hour", HOUR / 2),
+            (24 * HOUR, "ever", 24 * HOUR),
+            (24 * HOUR, "odd", 24 * HOUR),
+            (24 * HOUR, "gone", 24 * HOUR),
+            (0, "hour", HOUR),
+            (0, "ever", 0),
+        ] {
+            assert_eq!(question_ends(own, grant, &grants), end, "{own} {grant}");
+        }
+    }
 }

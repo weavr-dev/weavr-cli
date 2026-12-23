@@ -10,8 +10,8 @@ use weavr_types::{ApprovalMode, Capability, Scope};
 
 use crate::commands::{
     EXIT_REFUSED, EXIT_UNEXPECTED, EXIT_UNREACHABLE, EXIT_USAGE, Failure, Outcome, account_failure,
-    account_here, call, confirmed, failure, interactive, logged_in, print_json, printable,
-    remote_failure, text_field, unexpected,
+    account_here, ambiguous, call, confirmed, failure, interactive, logged_in, print_json,
+    printable, remote_failure, text_field, unexpected,
 };
 use crate::ipc::{Connection, Request, Response, ShareWhat};
 use crate::messages::Messages;
@@ -57,9 +57,7 @@ pub(crate) fn service_failure(m: &Messages, target: &str, reply: Response) -> Fa
                 m.fmt("error.not_found", &[("target", target)]),
             );
         }
-        Response::Ambiguous { .. } => {
-            return failure(EXIT_USAGE, m.fmt("error.ambiguous", &[("target", target)]));
-        }
+        Response::Ambiguous { candidates } => return ambiguous(m, target, &candidates),
         Response::Error { code } => code,
         other => return unexpected(m, format!("{other:?}")),
     };
@@ -192,15 +190,20 @@ pub async fn grant(conn: &mut Connection, paths: &StatePaths, m: &Messages, w: W
         ShareWhat::Device => (ShareWhat::Device, m.get("grant.device")),
     };
     let everyone = w.grantee == EVERYONE;
-    // A whole team is named before it is let in; for a person the relay finds the team.
+    // A whole team is named before it is let in, and so is the team a person is let in through
+    // where there are several.
     let team = match (&w.team, everyone) {
-        (None, false) => None,
+        (None, false) => crate::team::shared_with(paths, m, &w.grantee).await?,
         (wanted, _) => Some(crate::team::chosen(paths, m, wanted.as_deref()).await?),
     };
     let who = match &team {
         Some((_, name)) if everyone => m.fmt("grant.everyone", &[("team", &printable(name))]),
         _ => format!("@{}", printable(w.grantee.trim_start_matches('@'))),
     };
+    let through = team
+        .as_ref()
+        .filter(|_| !everyone)
+        .map(|(_, name)| m.fmt("grant.team", &[("team", &printable(name))]));
     // The preview says what will and will not be possible before anything is saved (AC-10).
     let preview = weavr_types::preview(&capabilities);
     let mut lines = vec![m.fmt("grant.preview_can", &[("login", &who), ("alias", &name)])];
@@ -211,6 +214,7 @@ pub async fn grant(conn: &mut Connection, paths: &StatePaths, m: &Messages, w: W
     for c in &preview.cannot {
         lines.push(format!("  ✗ {}", capability_text(m, *c)));
     }
+    lines.extend(through.clone());
     let means = consequences(m, everyone, &what, duration_secs.is_none(), w.auto_accept);
     lines.extend(means);
     if let Some(secs) = duration_secs {
@@ -267,6 +271,9 @@ pub async fn grant(conn: &mut Connection, paths: &StatePaths, m: &Messages, w: W
                     &[("login", &who), ("alias", &name), ("until", &until)]
                 )
             );
+            if let Some(through) = through {
+                println!("{through}");
+            }
             Ok(())
         }
         other => Err(service_failure(m, &who, other)),
@@ -433,6 +440,60 @@ fn is_for(grantee: Option<&str>, wanted: &str) -> bool {
     }
 }
 
+/// How a sentence names them; `None` is everyone, as `weavr revoke --all` means it.
+fn who_text(m: &Messages, who: Option<&str>) -> String {
+    match who {
+        Some(EVERYONE) | None => m.get("grant.everyone_short"),
+        Some(login) => format!("@{}", printable(login.trim_start_matches('@'))),
+    }
+}
+
+/// Whether a grant of the session, for `grantee`, still matters to whoever took back `who`'s:
+/// the one for everyone lets that person in too, and one person's outlasts everyone's.
+fn beside(grantee: Option<&str>, who: Option<&str>) -> bool {
+    who.is_some_and(|who| grantee.is_some() == (who == EVERYONE))
+}
+
+/// The grants `who` has for the one terminal that `named` means, by id or name. Several
+/// terminals of that name are refused with their ids, as `weavr ask` does: nobody may take one
+/// for private while it was another that was meant.
+fn grants_named<'a>(
+    m: &Messages,
+    given: &'a [Value],
+    who: &str,
+    named: &str,
+) -> Result<Vec<&'a Value>, Failure> {
+    let theirs = |key: &str| -> Vec<&'a Value> {
+        let is = |g: &&Value| g["session_id"].is_string() && text_field(g, key) == named;
+        let here = given.iter().filter(is);
+        here.filter(|g| is_for(g["grantee"].as_str(), who))
+            .collect()
+    };
+    // An id is only ever one terminal, whatever another one is called.
+    let mut found = theirs("session_id");
+    if found.is_empty() {
+        found = theirs("session_alias");
+    }
+    let mut terminals: Vec<(String, String)> = found
+        .iter()
+        .map(|g| (text_field(g, "session_id"), text_field(g, "owner_device")))
+        .collect();
+    terminals.sort();
+    terminals.dedup();
+    if terminals.len() < 2 {
+        return Ok(found);
+    }
+    let (login, alias) = (who_text(m, Some(who)), printable(named));
+    let mut lines = vec![m.fmt(
+        "error.revoke_ambiguous",
+        &[("login", &login), ("alias", &alias)],
+    )];
+    let line =
+        |(id, device): &(String, String)| format!("  {}  {}", printable(id), printable(device));
+    lines.extend(terminals.iter().map(line));
+    Err(failure(EXIT_USAGE, lines.join("\n")))
+}
+
 pub async fn revoke(
     conn: &mut Connection,
     paths: &StatePaths,
@@ -453,6 +514,8 @@ pub async fn revoke(
             m.fmt("error.capability_unknown", &[("name", &printable(c))]),
         ));
     }
+    // The terminal the grants are for, where one is named.
+    let mut terminal = None;
     let (who, what, ids): (Option<&str>, String, Vec<String>) =
         match (all, targets.as_slice(), &wide) {
             (true, [session], None) => {
@@ -463,21 +526,17 @@ pub async fn revoke(
                     Response::Json { .. } => {
                         let alias = printable(session);
                         println!("{}", m.fmt("revoke.session", &[("alias", &alias)]));
-                        say_what_still_reaches(conn, paths, m, session).await
+                        say_what_still_reaches(conn, paths, m, None, session, session).await
                     }
                     other => Err(service_failure(m, session, other)),
                 };
             }
             (false, [who, session], None) => {
                 let given = given(conn, paths, m).await?;
-                let named = |g: &&Value| {
-                    is_for(g["grantee"].as_str(), who)
-                        && g["session_id"].is_string()
-                        && [text_field(g, "session_alias"), text_field(g, "session_id")]
-                            .contains(session)
-                };
-                let ids = given.iter().filter(named).map(|g| text_field(g, "id"));
-                (Some(who), printable(session), ids.collect())
+                let grants = grants_named(m, &given, who, session)?;
+                terminal = grants.first().map(|g| text_field(g, "session_id"));
+                let ids = grants.iter().map(|g| text_field(g, "id")).collect();
+                (Some(who), printable(session), ids)
             }
             (true, [], Some(wide)) | (false, [_], Some(wide)) => {
                 let who = targets.first().map(String::as_str);
@@ -504,10 +563,7 @@ pub async fn revoke(
             other => return Err(service_failure(m, who.unwrap_or_default(), other)),
         }
     }
-    let login = match who {
-        Some(EVERYONE) | None => m.get("grant.everyone_short"),
-        Some(login) => format!("@{}", printable(login.trim_start_matches('@'))),
-    };
+    let login = who_text(m, who);
     let gone = capability.as_deref().and_then(Capability::parse);
     let (key, gone) = match gone {
         Some(c) => ("revoke.capability", capability_text(m, c)),
@@ -519,22 +575,34 @@ pub async fn revoke(
         ("capability", &gone),
     ];
     println!("{}", m.fmt(key, &values));
-    match targets.as_slice() {
-        [_, session] => say_what_still_reaches(conn, paths, m, session).await,
+    match (targets.as_slice(), terminal) {
+        ([_, typed], Some(id)) => say_what_still_reaches(conn, paths, m, who, &id, typed).await,
         _ => Ok(()),
     }
 }
 
-/// After a session's own grants are gone, a workspace's or the computer's may still reach it:
-/// said, so that nobody takes it for private.
+/// After grants of a session are gone, others may still reach it: a workspace's or the
+/// computer's, what everyone was given beside the one person `who`, or one person beside
+/// everyone. Said, so that nobody takes it for private. The session is found by its id, or, if
+/// it is on another computer, the one here that was `typed`.
 async fn say_what_still_reaches(
     conn: &mut Connection,
     paths: &StatePaths,
     m: &Messages,
+    who: Option<&str>,
     session: &str,
+    typed: &str,
 ) -> Outcome {
-    let target = session.to_owned();
-    let Response::Session { session } = call(conn, m, Request::Resolve { target }).await? else {
+    let terminal = printable(typed);
+    let mut here = None;
+    for target in [session, typed] {
+        let target = target.to_owned();
+        if let Response::Session { session } = call(conn, m, Request::Resolve { target }).await? {
+            here = Some(session);
+            break;
+        }
+    }
+    let Some(session) = here else {
         return Ok(());
     };
     let key = weavr_types::workspace_key(&session.workspace);
@@ -543,6 +611,7 @@ async fn say_what_still_reaches(
         let line = match g.scope() {
             Some(Scope::Workspace(_)) => "revoke.still_workspace",
             Some(Scope::Device) => "revoke.still_device",
+            Some(Scope::Session(_)) if beside(g.grantee.as_deref(), who) => "revoke.still_terminal",
             _ => continue,
         };
         if g.holds(&now) && g.reaches(&session.id, &key) {
@@ -554,7 +623,12 @@ async fn say_what_still_reaches(
                 .grantee
                 .as_ref()
                 .map_or(EVERYONE.to_owned(), |_| who.clone());
-            println!("{}", m.fmt(line, &[("login", &who), ("typed", &typed)]));
+            let args = [
+                ("login", who.as_str()),
+                ("typed", &typed),
+                ("terminal", &terminal),
+            ];
+            println!("{}", m.fmt(line, &args));
         }
     }
     Ok(())

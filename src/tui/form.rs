@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::hits::{clip, contains, width};
+use super::meant::Spot;
 use super::overlay::{Action, Key, Outcome, Page, centred, title, wrap};
 use super::theme::Theme;
 
@@ -165,6 +166,22 @@ impl Form {
             _ => {}
         }
         Outcome::Stay
+    }
+
+    pub(super) fn spots(&self, area: Rect) -> Vec<Spot> {
+        let places = self.places(area);
+        let all = places.rows.into_iter().chain(places.buttons);
+        let spot = |(place, index): (Rect, usize)| {
+            let row = &self.rows[index];
+            let does = format!("{:?} {}", row.does, row.value);
+            let name = match &row.does {
+                Does::Heading => return None,
+                Does::Turn(..) => format!("{index}"),
+                Does::Open(action) | Does::Button(action) => format!("{action:?}"),
+            };
+            Some(Spot { place, name, does })
+        };
+        all.filter_map(spot).collect()
     }
 
     /// Whether a click in column `col` of a row is for the list of all its values.

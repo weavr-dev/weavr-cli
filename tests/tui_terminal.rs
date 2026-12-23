@@ -355,6 +355,73 @@ fn sessions_started_elsewhere_in_the_folder_have_a_tab() {
     leave(&view);
 }
 
+/// A second `weavr` opens a tab in the same workspace: that one is in front there, not here.
+#[test]
+fn a_line_arrives_whole_while_another_surface_opens_a_tab() {
+    let home = TestHome::new();
+    let work = home.path().join("iki-yuzey");
+    std::fs::create_dir_all(&work).unwrap();
+    let ready = |view: &Terminal, count: &str| {
+        let seen = || view.screen_text().contains(count);
+        let ready = wait_until(Duration::from_secs(20), seen);
+        assert!(ready, "no {count}:\n{}", view.screen_text());
+    };
+    let first = open_in_terminal(&home, &work);
+    ready(&first, "1 running");
+    let second = open_in_terminal(&home, &work);
+    ready(&second, "1 running");
+    std::thread::sleep(Duration::from_secs(1));
+
+    first.write_input(b"echo yarim-").unwrap();
+    ready(&first, "yarim-");
+    second.write_input(b"\x02c").unwrap();
+    ready(&second, "2 running");
+    ready(&first, "2 running");
+    // The layout of the other one has arrived.
+    std::thread::sleep(Duration::from_secs(3));
+    first.write_input(b"satir\r").unwrap();
+    let whole = || first.screen_text().matches("yarim-satir").count() >= 2;
+    let whole = wait_until(Duration::from_secs(10), whole);
+    assert!(whole, "{}", first.screen_text());
+    leave(&second);
+    leave(&first);
+}
+
+/// The other one changed a name, which nobody hears of. The new tab is refused for that, and
+/// what was typed ahead is still for the new terminal.
+#[test]
+fn what_is_typed_ahead_goes_to_the_terminal_that_was_started() {
+    let home = TestHome::new();
+    let work = home.path().join("yeni-sekme");
+    std::fs::create_dir_all(&work).unwrap();
+    let ready = |view: &Terminal, text: &str| {
+        let seen = || view.screen_text().contains(text);
+        let ready = wait_until(Duration::from_secs(20), seen);
+        assert!(ready, "no {text}:\n{}", view.screen_text());
+    };
+    let first = open_in_terminal(&home, &work);
+    ready(&first, "1 running");
+    let second = open_in_terminal(&home, &work);
+    ready(&second, "1 running");
+    std::thread::sleep(Duration::from_secs(1));
+    second.write_input(b"\x02,").unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    second.write_input(b"\x15sunucu\r").unwrap();
+    ready(&second, "1 sunucu");
+
+    first.write_input(b"\x02c").unwrap();
+    first.write_input(b"echo onden\r").unwrap();
+    ready(&first, "1 sunucu");
+    ready(&first, "2 running");
+    std::thread::sleep(Duration::from_secs(2));
+    // In front, and not the one that was there before.
+    let text = first.screen_text();
+    assert!(text.contains("2 cmd ") && text.contains("┏ cmd "), "{text}");
+    assert!(text.matches("onden").count() >= 2, "{text}");
+    leave(&second);
+    leave(&first);
+}
+
 #[test]
 fn reopening_a_workspace_brings_the_history_back_for_the_wheel() {
     let home = TestHome::new();
@@ -473,7 +540,7 @@ fn a_plain_weavr_opens_the_interface_and_workspaces_are_switched_with_the_mouse(
         );
     };
     shows("1 running");
-    shows("▸ birinci");
+    shows("► birinci");
     std::thread::sleep(Duration::from_secs(1));
     view.write_input(b"echo birinci-alan\r").unwrap();
     shows("birinci-alan");
@@ -484,7 +551,7 @@ fn a_plain_weavr_opens_the_interface_and_workspaces_are_switched_with_the_mouse(
     view.write_input(b"yok\r").unwrap();
     shows("There is no such folder.");
     view.write_input(b"\x7f\x7f\x7fikinci\r").unwrap();
-    shows("▸ ikinci");
+    shows("► ikinci");
     assert!(
         wait_until(Duration::from_secs(20), || home.sessions_json().len() == 2
             && screen().contains("1 running")),
@@ -508,7 +575,7 @@ fn a_plain_weavr_opens_the_interface_and_workspaces_are_switched_with_the_mouse(
 
     // Back to the first: its session never stopped and its screen comes back.
     click_text(&view, "  birinci");
-    shows("▸ birinci");
+    shows("► birinci");
     shows("birinci-alan");
     let running = |v: &serde_json::Value| v["state"] == "running";
     assert!(home.sessions_json().iter().filter(|s| running(s)).count() >= 2);
@@ -1014,12 +1081,12 @@ fn the_list_of_agents_leads_to_one_in_another_workspace() {
         );
     };
     sees("& api");
-    sees("▸ proje");
+    sees("► proje");
     assert!(!view.screen_text().contains("BURADAYIM"));
     view.write_input(b"\x02a").unwrap();
     sees("api · Claude Code · background work running · sunucu");
     view.write_input(b"\r").unwrap();
-    sees("▸ sunucu");
+    sees("► sunucu");
     sees("BURADAYIM");
     sees("┏ api · background work");
     view.write_input(b"\x02d").unwrap();
@@ -1198,6 +1265,64 @@ fn a_program_that_ended_keeps_its_last_screen_and_starts_again() {
         "{}",
         screen()
     );
+    leave(&view);
+}
+
+/// The service keeps last screens only while it runs. A pane that lost its own says so; one of
+/// a program that wrote nothing is just empty.
+#[test]
+fn a_last_screen_that_went_with_the_service_is_told_as_gone() {
+    const GONE: &str = "Its last screen is gone";
+    let home = TestHome::new();
+    let work = home.path().join("shop-api");
+    std::fs::create_dir_all(&work).unwrap();
+    let folder = work.display().to_string();
+    let out = home.weavr(&[
+        "session",
+        "start",
+        "--name",
+        "quiet",
+        "--cwd",
+        &folder,
+        "--",
+        "cmd.exe",
+        "/d",
+        "/c",
+        "pause>nul& exit 3",
+    ]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let shows = |view: &Terminal, text: &str| {
+        let there = wait_until(Duration::from_secs(20), || {
+            view.screen_text().contains(text)
+        });
+        assert!(there, "{text}:\n{}", view.screen_text());
+    };
+    let view = open_in_terminal(&home, &work);
+    shows(&view, "2 quiet");
+    click_text(&view, "2 quiet");
+    std::thread::sleep(Duration::from_secs(1));
+    view.write_input(b" ").unwrap();
+    shows(&view, "Ended, exit code 3");
+    leave(&view);
+
+    let view = open_in_terminal(&home, &work);
+    shows(&view, "Ended, exit code 3");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!view.screen_text().contains(GONE), "it wrote nothing");
+    leave(&view);
+    assert!(home.weavr(&["daemon", "stop", "--yes"]).status.success());
+
+    // What ended before the service, and the shell that went with it.
+    let view = open_in_terminal(&home, &work);
+    shows(&view, "Ended, exit code 3");
+    shows(&view, GONE);
+    click_text(&view, "1 ");
+    shows(&view, "Stopped with Weavr");
+    shows(&view, GONE);
+    std::thread::sleep(Duration::from_secs(1));
+    click_text(&view, "[Start again]");
+    let left = || view.screen_text().contains(GONE);
+    assert!(wait_until(Duration::from_secs(20), || !left()));
     leave(&view);
 }
 

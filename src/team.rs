@@ -11,7 +11,7 @@ use crate::account::Account;
 use crate::commands::{
     EXIT_REFUSED, EXIT_UNREACHABLE, EXIT_USAGE, Failure, Outcome, account_failure, account_here,
     ask, call, confirmed, connect_failure, failure, interactive, print_json, print_lost_notice,
-    printable, remote_failure, text_field, unexpected,
+    printable, remote_failure, text_field, unexpected, unknown_to_service,
 };
 use crate::ipc::{self, Connection, Request, Response};
 use crate::messages::Messages;
@@ -107,6 +107,48 @@ impl Api {
             }
         }
     }
+}
+
+/// The one of the account's teams that `login` is on too, by id and name, where a grant names
+/// none: several are refused, before anything is previewed. `None` leaves it to the relay, which
+/// takes the only team both are on: with a single team, a login on none of them (it says so),
+/// and a service from before it could be asked.
+pub(crate) async fn shared_with(
+    paths: &StatePaths,
+    m: &Messages,
+    login: &str,
+) -> Result<Option<(String, String)>, Failure> {
+    let mut api = Api::new(paths, m, None).await?;
+    // Not through `call`, which gives up where the service does not know the question.
+    let reply = api.conn.call(Request::Teams).await;
+    let teams = match reply.map_err(|e| unexpected(m, e))? {
+        Response::Teams { teams, .. } => teams,
+        Response::Error { code } if unknown_to_service(&code) => return Ok(None),
+        other => {
+            let server = &api.account.server;
+            return Err(account_failure(m, server, "", team_failure, other));
+        }
+    };
+    if teams.len() < 2 {
+        return Ok(None);
+    }
+    let login = login.trim_start_matches('@');
+    let mut shared = Vec::new();
+    for team in &teams {
+        let id = text_field(team, "id");
+        let request = Request::TeamMembers { team: id.clone() };
+        let members = api.value(m, request).await?;
+        let mut members = members.as_array().into_iter().flatten();
+        if members.any(|p| text_field(p, "login").eq_ignore_ascii_case(login)) {
+            shared.push((id, text_field(team, "name")));
+        }
+    }
+    if shared.len() > 1 {
+        let who = format!("@{}", printable(login));
+        let several = m.fmt("error.grant_team_required", &[("login", &who)]);
+        return Err(failure(EXIT_USAGE, several));
+    }
+    Ok(shared.pop())
 }
 
 /// The id and name of the team `wanted` names, or of the active or only one.
@@ -277,10 +319,12 @@ pub async fn run(paths: &StatePaths, m: &Messages, action: TeamAction, program: 
             Ok(())
         }
         TeamAction::Uninvite { invite, team } => {
-            let team = api.find(m, team.as_deref(), None).await?.id;
+            let found = api.find(m, team.as_deref(), None).await?;
+            let name = printable(&text_field(&found.team, "name"));
+            let team = found.id;
             api.ask(m, "", Request::TeamUninvite { team, invite })
                 .await?;
-            println!("{}", m.get("team.uninvited"));
+            println!("{}", m.fmt("team.uninvited", &[("team", &name)]));
             Ok(())
         }
         TeamAction::Join { code } => {
@@ -304,6 +348,7 @@ pub async fn run(paths: &StatePaths, m: &Messages, action: TeamAction, program: 
             let args = [
                 ("login", printable(&text_field(&found.member, "login"))),
                 ("role", role_text(m, &role)),
+                ("team", printable(&text_field(&found.team, "name"))),
             ];
             println!("{}", fmt_owned(m, "team.role_set", &args));
             Ok(())
@@ -312,14 +357,14 @@ pub async fn run(paths: &StatePaths, m: &Messages, action: TeamAction, program: 
             let found = api.find(m, team.as_deref(), Some(&login)).await?;
             let who = printable(&text_field(&found.member, "login"));
             let name = printable(&text_field(&found.team, "name"));
-            let args = [("login", who.clone()), ("team", name)];
+            let args = [("login", who), ("team", name)];
             confirm(m, yes, &fmt_owned(m, "prompt.team_remove", &args))?;
             let request = Request::TeamRemove {
                 team: found.id,
                 member: text_field(&found.member, "account_id"),
             };
             api.ask(m, "", request).await?;
-            println!("{}", m.fmt("team.removed", &[("login", &who)]));
+            println!("{}", fmt_owned(m, "team.removed", &args));
             Ok(())
         }
         TeamAction::Leave { yes, team } => {
@@ -335,24 +380,28 @@ pub async fn run(paths: &StatePaths, m: &Messages, action: TeamAction, program: 
             let found = api.find(m, team.as_deref(), Some(&login)).await?;
             let who = printable(&text_field(&found.member, "login"));
             let name = printable(&text_field(&found.team, "name"));
-            let args = [("login", who.clone()), ("team", name)];
+            let args = [("login", who), ("team", name)];
             confirm(m, yes, &fmt_owned(m, "prompt.team_transfer", &args))?;
             let request = Request::TeamTransfer {
                 team: found.id,
                 member: text_field(&found.member, "account_id"),
             };
             api.ask(m, "", request).await?;
-            println!("{}", m.fmt("team.transferred", &[("login", &who)]));
+            println!("{}", fmt_owned(m, "team.transferred", &args));
             Ok(())
         }
         TeamAction::Rename { name, team } => {
-            let team = api.find(m, team.as_deref(), None).await?.id;
+            let found = api.find(m, team.as_deref(), None).await?;
             let request = Request::TeamRename {
-                team,
+                team: found.id,
                 name: name.clone(),
             };
             api.ask(m, "", request).await?;
-            println!("{}", m.fmt("team.renamed", &[("team", &printable(&name))]));
+            let args = [
+                ("old", printable(&text_field(&found.team, "name"))),
+                ("team", printable(&name)),
+            ];
+            println!("{}", fmt_owned(m, "team.renamed", &args));
             Ok(())
         }
         TeamAction::Delete {
@@ -545,13 +594,24 @@ pub(crate) async fn shared_with_me(
     Ok(list.as_array().into_iter().flatten().map(share).collect())
 }
 
+/// A team as the window showed it when the person chose something there. Another one may be
+/// active by the time it is asked for, or shown by the time it is done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownTeam {
+    pub id: String,
+    pub name: String,
+}
+
 /// A change to a team asked for in the interface. The service checks that a person asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Create(String),
     Join(String),
-    /// For one login, or open to anyone with the code.
-    Invite(Option<String>),
+    /// Into that team, for one login or open to anyone with the code.
+    Invite {
+        team: ShownTeam,
+        login: Option<String>,
+    },
     Use(String),
 }
 
@@ -572,10 +632,11 @@ pub(crate) async fn change(
             let name = printable(&text_field(&joined, "team_name"));
             Ok((Some(m.fmt("team.joined", &[("team", &name)])), None))
         }
-        Change::Invite(login) => {
-            let team = api.find(m, None, None).await?.id;
-            let (_, link) = create_invite(&mut api, m, team, login, None).await?;
-            Ok((None, Some(printable(&link))))
+        // By its id alone: the relay refuses a team that is no longer the person's.
+        Change::Invite { team, login } => {
+            let (_, link) = create_invite(&mut api, m, team.id, login, None).await?;
+            let whose = m.fmt("tui.team.invited_to", &[("team", &team.name)]);
+            Ok((Some(whose), Some(printable(&link))))
         }
         Change::Use(id) => {
             api.ask(m, "", Request::TeamUse { team: id }).await?;

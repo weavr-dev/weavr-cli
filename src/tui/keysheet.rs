@@ -51,6 +51,7 @@ const SINGLE: &[&[Group]] = &[
     &[Group::Weavr],
 ];
 
+const SIGNS: &str = "tui.signs";
 const MOUSE: [&str; 8] = [
     "tui.mouse.click",
     "tui.mouse.buttons",
@@ -59,8 +60,20 @@ const MOUSE: [&str; 8] = [
     "tui.mouse.right",
     "tui.mouse.link",
     "tui.mouse.wheel",
-    "tui.signs",
+    SIGNS,
 ];
+
+/// Like [`wrap`], for a list with commas: a row breaks between two parts of it, so a sign
+/// stays beside its meaning.
+fn wrap_list(text: &str, limit: u16) -> Vec<String> {
+    const KEPT: &str = "\u{a0}";
+    let parts: Vec<String> = text.split(", ").map(|p| p.replace(' ', KEPT)).collect();
+    if parts.iter().any(|part| width(part) >= limit) {
+        return wrap(text, limit);
+    }
+    let rows = wrap(&parts.join(", "), limit).into_iter();
+    rows.map(|row| row.replace(KEPT, " ")).collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Look {
@@ -166,6 +179,7 @@ impl App {
 
     /// Something happened, or a moment passed: the sheet comes when the prefix waits too long.
     pub fn tick(&mut self, now: Instant) {
+        self.tell_of_answers();
         self.age_toasts(now);
         self.look_at_ended(now);
         let window = self.overlay.is_some() || self.help;
@@ -324,7 +338,12 @@ impl App {
         };
         if self.help_at.mouse {
             for key in MOUSE {
-                for text in wrap(&self.texts.get(key), room) {
+                let text = self.texts.get(key);
+                let texts = match key {
+                    SIGNS => wrap_list(&text, room),
+                    _ => wrap(&text, room),
+                };
+                for text in texts {
                     pieces.push(line(text, rows));
                     rows += 1;
                 }
@@ -892,5 +911,25 @@ mod tests {
         let low = menu.rects(whole((80, 9)));
         assert!(low.rules.is_empty());
         assert_eq!(low.items.len(), 7);
+    }
+
+    /// A sign at the end of a row, with its meaning in the next, would be read wrongly.
+    #[test]
+    fn every_sign_stands_beside_its_meaning() {
+        for (language, _) in LANGUAGES {
+            let told = Messages::for_language(language).get("tui.signs");
+            let meanings: Vec<&str> = told.split(", ").collect();
+            assert_eq!(meanings.len(), 8);
+            for wide in [120, 80, 58, 40] {
+                let mut app = app(language);
+                app.open_mouse_help();
+                let help = app.help_parts(app.window_area(whole((wide, 50))));
+                let rows: Vec<&str> = help.pieces.iter().map(|p| p.text.as_str()).collect();
+                for meaning in &meanings {
+                    let there = rows.iter().any(|row| row.contains(meaning));
+                    assert!(there, "{language} {wide}: {meaning}: {rows:#?}");
+                }
+            }
+        }
     }
 }

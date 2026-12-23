@@ -479,6 +479,7 @@ mod tests {
             Some((hits::width(&row[..at]) + 1, u16::try_from(y).unwrap()))
         });
         let (col, row) = found.unwrap_or_else(|| panic!("no {text:?} in\n{}", all.join("\n")));
+        app.a_while_later(AREA);
         press(app, col, row)
     }
 
@@ -583,7 +584,7 @@ mod tests {
             |app| {
                 app.on_keys(b"\x02,", AREA);
             },
-            |app| app.tell("x".into()),
+            |app| app.show_text("x".into()),
         ];
         for open in open {
             let mut app = with_browser();
@@ -723,6 +724,7 @@ mod tests {
             ..status(&[])
         }));
         app.refresh_page();
+        app.a_while_later(AREA);
     }
 
     #[test]
@@ -732,11 +734,14 @@ mod tests {
         app.on_keys(b"\x02s", AREA);
         app.on_keys("\x1b[B".repeat(8).as_bytes(), AREA);
         app.on_keys(b"\r", AREA);
+        app.a_while_later(AREA);
         assert_eq!(app.on_keys(b"\r", AREA), [Effect::TurnBrowsersOn]);
         app.browsers.busy = false;
         let _ = app.browsers_told(Some(status(&[])));
         app.refresh_page();
+        app.a_while_later(AREA);
         assert!(app.on_keys(b"\r", AREA).is_empty());
+        app.a_while_later(AREA);
         assert_eq!(app.on_keys(b"\r", AREA), [Effect::PairBrowser]);
         offered(&mut app, PairState::Waiting { expires_in_secs: 9 });
         assert!(said(&app).contains("0:09"));
@@ -804,7 +809,7 @@ mod tests {
         for part in [
             "Uzaktan erişim kapatıldı",
             "hâlâ çalışıyor olabilir",
-            "sonlandır: api, derleme",
+            "bitir: api, derleme",
             "ele geçirilmiş say",
         ] {
             assert!(said(&app).contains(part), "{part}: {}", said(&app));

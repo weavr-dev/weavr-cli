@@ -107,6 +107,52 @@ mod tests {
         }
     }
 
+    /// What the interface shows is called a terminal, and it is ended, not terminated (glossary:
+    /// a session is the process behind it). Commands keep the words they are typed with.
+    #[test]
+    fn the_interface_speaks_of_terminals() {
+        let on_screen = |key: &str| {
+            let words = key.starts_with("tui.words.");
+            let others = [
+                "ask.",
+                "request_state.",
+                "inbox_state.",
+                "inbox.why.",
+                "capability.",
+            ];
+            let shown = others.iter().any(|start| key.starts_with(start));
+            let both = [
+                "team.joined",
+                "team.sessions_none",
+                "notice.lost",
+                "login.done",
+                "login.logged_out",
+                "status.disconnected",
+                "error.grant_invalid",
+                "error.grant_server_old",
+                "error.no_agent",
+                "error.not_found",
+                "error.older_service",
+                "error.refused_from_session",
+                "error.remote_ambiguous",
+                "error.remote_target",
+                "error.workspace_unknown",
+            ];
+            !words && (shown || key.starts_with("tui.") || both.contains(&key))
+        };
+        for (catalog, not) in [
+            (EN, &["session", "terminate"][..]),
+            (TR, &["oturum", "sonlandır"]),
+        ] {
+            let wrong = parse(catalog).into_iter().filter(|(key, text)| {
+                let text = text.to_lowercase().replace("weavr session", "");
+                on_screen(key) && not.iter().any(|word| text.contains(word))
+            });
+            let wrong: Vec<_> = wrong.collect();
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+    }
+
     #[test]
     fn fmt_replaces_placeholders() {
         let m = Messages::for_language("tr");

@@ -95,6 +95,8 @@ pub enum Target {
     Updates,
     /// The answers nobody has read.
     Answers,
+    /// The accepted question that has no card.
+    Answering,
 }
 
 /// Columns `text` takes on the screen.

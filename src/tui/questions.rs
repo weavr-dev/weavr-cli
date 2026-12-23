@@ -14,11 +14,13 @@ use weavr_types::Stage;
 use super::app::{App, Notice};
 use super::hits::{self, Target, width};
 use super::overlay::{Action, Item, Page, wrap};
+use super::toasts::Opens;
 use crate::commands::printable;
 use crate::inbox::{printable_text, why_text};
 use crate::ipc::{QuestionView, QuestionWay};
 use crate::messages::Messages;
 use crate::output::now_ms;
+use weavr_client::question_ends;
 
 /// Widest the card gets, border included.
 const CARD_WIDTH: u16 = 60;
@@ -26,8 +28,11 @@ const CARD_WIDTH: u16 = 60;
 const LOW: u16 = 16;
 /// Rows of the question itself; a longer one is read in its window before it is accepted.
 const TEXT_ROWS: usize = 4;
-/// How long the card says that an answer was sent.
+/// How long a question that waits for its agent keeps the card, and how long the end of an
+/// agent's work is the end of its answer.
 const SENT_SHOWN: Duration = Duration::from_secs(20);
+/// How long an answer that went out can be opened here: its message waits behind open windows.
+const SENT_KEPT: Duration = Duration::from_secs(10 * 60);
 /// Clicks on a card that has just appeared under the mouse do nothing for this long.
 const SETTLE: Duration = Duration::from_millis(500);
 
@@ -78,8 +83,10 @@ pub struct Question {
     pub state: State,
     /// How its session's agent can be asked.
     way: Option<QuestionWay>,
-    /// When it ends unanswered; 0 in a record that does not say.
+    /// When it ends unanswered; 0 in a record that does not say. It ends with the grant it came
+    /// by, too.
     expires_ms: i64,
+    grant_id: String,
     /// Its answer was read from the agent's screen and wants a careful look.
     from_screen: bool,
     /// Why an agent that tried gave no answer; it waits for its owner again.
@@ -95,10 +102,22 @@ impl Question {
         matches!(self.state, State::Asked | State::Draft(_))
     }
 
-    /// Whether all is known that its owner must see before saying yes (WR-UI-03).
-    fn complete(&self, now_ms: i64) -> bool {
+    /// Whether all is known that its owner must see before saying yes (WR-UI-03); `ends_ms` is
+    /// when it can no longer be answered.
+    fn complete(&self, ends_ms: i64, now_ms: i64) -> bool {
         let named = [&self.from, &self.device, &self.alias];
-        self.expires_ms > now_ms && named.iter().all(|name| !name.is_empty())
+        ends_ms > now_ms && named.iter().all(|name| !name.is_empty())
+    }
+
+    /// The agent works on it: the service saw it do so.
+    fn taken(&self) -> bool {
+        matches!(self.state, State::Answering(Some(_))) && !self.queued
+    }
+
+    /// Whether the card is for it. What goes on or went well needs nobody, and the card stands
+    /// on a terminal.
+    fn for_the_card(&self) -> bool {
+        !self.taken() && !matches!(self.state, State::Sent(_))
     }
 
     /// Whether an agent can take it; also where the service does not say how.
@@ -115,6 +134,8 @@ impl Question {
 #[derive(Debug, Default)]
 pub struct Questions {
     list: Vec<Question>,
+    /// The answers that went out and are not said yet: which question, and to whom.
+    sent_to: Vec<(String, String)>,
     /// Put aside by the owner until something new happens.
     later: HashSet<(String, std::mem::Discriminant<State>)>,
     /// Decisions on their way to the service.
@@ -166,6 +187,7 @@ fn shown(view: &QuestionView) -> Option<Question> {
         state,
         way: view.way,
         expires_ms: view.expires_ms,
+        grant_id: view.grant_id.clone(),
         from_screen: view.detail.as_deref() == Some("from_screen"),
         back: view.detail.clone().filter(|_| view.status == "delivered"),
         queued: view.queued,
@@ -181,7 +203,7 @@ fn rows_of(text: &str, limit: u16) -> Vec<String> {
 
 /// Who asks from where, what for, and how long it can still be answered: a word and its
 /// value for each.
-fn facts(q: &Question, now_ms: i64, texts: &Messages) -> Vec<(String, String)> {
+fn facts(q: &Question, ends_ms: i64, now_ms: i64, texts: &Messages) -> Vec<(String, String)> {
     let mut facts = vec![
         (
             texts.get("tui.question.from"),
@@ -196,9 +218,9 @@ fn facts(q: &Question, now_ms: i64, texts: &Messages) -> Vec<(String, String)> {
         ),
     ];
     if q.needs_owner() {
-        let left = q.expires_ms - now_ms;
+        let left = ends_ms - now_ms;
         let (key, count) = match left / 60_000 {
-            _ if q.expires_ms == 0 => ("tui.question.ends_unknown", 0),
+            _ if ends_ms == 0 => ("tui.question.ends_unknown", 0),
             ..1 => ("tui.question.ends_now", 0),
             minutes @ ..60 => ("tui.question.ends_minutes", minutes),
             minutes => ("tui.question.ends_hours", minutes / 60),
@@ -258,7 +280,7 @@ fn state_text(q: &Question, deciding: bool, texts: &Messages) -> String {
 impl Questions {
     /// Takes the service's current list; `true` when its owner should hear about it.
     pub fn update(&mut self, views: &[QuestionView], now: Instant) -> bool {
-        let mut news = false;
+        let (mut news, mut tell) = (false, Vec::new());
         let mut list: Vec<Question> = Vec::new();
         for item in views {
             let Some(mut new) = shown(item) else { continue };
@@ -280,9 +302,15 @@ impl Questions {
                 (State::Answering(_), _) => {}
                 _ => news = self.started,
             }
+            let sent = |q: &Question| matches!(q.state, State::Sent(_));
+            // What its owner sent by hand is said as that is done.
+            if sent(&new) && !old.is_some_and(sent) && !self.deciding.contains(&new.id) {
+                tell.push((new.id.clone(), new.from.clone()));
+            }
             new.error = old.and_then(|q| q.error.clone());
             list.push(new);
         }
+        self.sent_to.extend(tell);
         // An ending stays until its owner closes it.
         let ended = |q: &&Question| matches!(q.state, State::Ended(..) | State::Sent(_));
         let told = self.list.iter().filter(ended);
@@ -294,8 +322,7 @@ impl Questions {
         for q in list.iter().filter(|q| matches!(q.state, State::Sent(_))) {
             self.sent.entry(q.id.clone()).or_insert(now);
         }
-        // An answer that went out needs nobody, so it does not stay on the card.
-        let over = |at: &Instant| now.saturating_duration_since(*at) >= SENT_SHOWN;
+        let over = |at: &Instant| now.saturating_duration_since(*at) >= SENT_KEPT;
         let reading = self.reading.as_deref();
         list.retain(|q| {
             !matches!(q.state, State::Sent(_))
@@ -308,7 +335,31 @@ impl Questions {
         self.list = list;
         self.started = true;
         self.place(now);
+        // An agent can be busy for long. The card comes back when its owner is needed.
+        if let Some((key, since)) = &self.on_card
+            && now.saturating_duration_since(*since) >= SENT_SHOWN
+            && self
+                .on_card()
+                .is_some_and(|q| matches!(q.state, State::Answering(_)))
+        {
+            self.later.insert(key.clone());
+            self.place(now);
+        }
         news
+    }
+
+    /// Whether the terminal's agent works on a question or answered one just now: that is said,
+    /// and "finished" beside it would be about the same thing.
+    pub fn about(&self, session: &str) -> bool {
+        let card = self.on_card().filter(|q| q.state != State::Asked);
+        let just = |q: &Question| {
+            self.sent
+                .get(&q.id)
+                .is_some_and(|s| s.elapsed() < SENT_SHOWN)
+        };
+        let told = |q: &&Question| q.taken() || just(q);
+        let mut told = self.list.iter().filter(told).chain(card);
+        told.any(|q| q.session == session)
     }
 
     /// Notes since when the card shows what it shows.
@@ -332,18 +383,29 @@ impl Questions {
     pub fn on_card(&self) -> Option<&Question> {
         let shown = || {
             let list = self.list.iter();
-            list.filter(|q| !self.later.contains(&q.news_key()))
+            list.filter(|q| q.for_the_card() && !self.later.contains(&q.news_key()))
         };
         shown()
             .find(|q| q.needs_owner())
-            .or_else(|| shown().find(|q| matches!(q.state, State::Ended(..) | State::Sent(_))))
+            .or_else(|| shown().find(|q| matches!(q.state, State::Ended(..))))
             .or_else(|| shown().next())
     }
 
     /// The question a key press opens, also one put aside.
     pub fn next(&self) -> Option<&Question> {
-        let waiting = self.list.iter().find(|q| q.needs_owner());
-        waiting.or_else(|| self.list.first())
+        let waiting = |q: &&Question| q.needs_owner();
+        // The card names the key.
+        let card = self.on_card().filter(waiting);
+        card.or_else(|| self.list.iter().find(waiting))
+            .or_else(|| self.list.first())
+    }
+
+    /// The question an agent works on or is to work on, when the card does not say so.
+    pub fn answering(&self) -> Option<&Question> {
+        let card = self.on_card().map(|q| &q.id);
+        let accepted = |q: &&Question| matches!(q.state, State::Answering(_));
+        let mut list = self.list.iter().filter(accepted);
+        list.find(|q| Some(&q.id) != card)
     }
 
     pub fn deciding(&self, id: &str) -> bool {
@@ -411,6 +473,35 @@ impl Questions {
 }
 
 impl App {
+    /// Says which answers went out since the last time; a click opens them.
+    pub(super) fn tell_of_answers(&mut self) {
+        for (id, from) in std::mem::take(&mut self.questions.sent_to) {
+            // Whoever has it open sees it.
+            let open = matches!(self.page(), Some((Page::Question, _)));
+            if open && self.questions.reading.as_ref() == Some(&id) {
+                continue;
+            }
+            let text = self.texts.fmt("tui.toast.answer_sent", &[("login", &from)]);
+            self.say_to_open(Opens::Question(id), text);
+        }
+    }
+
+    /// What the status bar says of an accepted question without a card: that the agent works on
+    /// it, or that it waits, perhaps for its owner to clear the input row.
+    pub(super) fn answering_text(&self) -> Option<String> {
+        let q = self.questions.answering()?;
+        let key = match q.queued {
+            true => "tui.status.queued",
+            false => "tui.status.answering",
+        };
+        Some(self.texts.fmt(key, &[("login", &q.from)]))
+    }
+
+    /// When the question can no longer be answered.
+    fn question_ends(&self, q: &Question) -> i64 {
+        question_ends(q.expires_ms, &q.grant_id, self.shares.all())
+    }
+
     /// Where the card goes: over the top right of the panes, below their titles. An open window
     /// has the screen for itself.
     pub fn card(&self, area: Rect) -> Option<Card> {
@@ -434,8 +525,8 @@ impl App {
             }
         }
         let deciding = self.questions.deciding(&q.id);
-        let now_ms = now_ms();
-        let facts = facts(q, now_ms, texts);
+        let (ends_ms, now_ms) = (self.question_ends(q), now_ms());
+        let facts = facts(q, ends_ms, now_ms, texts);
         let words = facts.iter().map(|(word, _)| width(word)).max();
         let pad = usize::from(words.unwrap_or_default());
         let fact = |(word, value): (String, String)| {
@@ -456,7 +547,7 @@ impl App {
         text.extend(gap(3));
         let choices: &[(&str, CardButton)] = match &q.state {
             _ if deciding => &[],
-            State::Asked if !q.complete(now_ms) => &[
+            State::Asked if !q.complete(ends_ms, now_ms) => &[
                 ("read", CardButton::Read),
                 ("no", CardButton::No),
                 ("later", CardButton::Later),
@@ -482,8 +573,9 @@ impl App {
                 ("read_send", CardButton::Read),
                 ("later", CardButton::Later),
             ],
-            State::Sent(_) => &[("read", CardButton::Read), ("close", CardButton::Later)],
-            State::Answering(_) | State::Ended(..) => &[("close", CardButton::Later)],
+            State::Answering(_) | State::Sent(_) | State::Ended(..) => {
+                &[("close", CardButton::Later)]
+            }
         };
         let height = u16::try_from(text.len() + 3).unwrap_or(u16::MAX);
         if height + 1 > panes.height {
@@ -530,15 +622,15 @@ impl App {
             rows.push((place, hint));
         }
         let mut title = texts.fmt("tui.question.title", &[("login", &q.from)]);
-        let list = &self.questions.list;
-        if list.len() > 1 {
+        let list = self.questions.list.iter();
+        let mut order: Vec<&Question> = list.filter(|q| q.for_the_card()).collect();
+        if order.len() > 1 {
             // Those that wait for the owner are counted first.
-            let mut order: Vec<&Question> = list.iter().collect();
             order.sort_by_key(|o| !o.needs_owner());
             let at = order.iter().take_while(|o| o.id != q.id).count();
             let numbers = [
                 ("at", &*(at + 1).to_string()),
-                ("all", &*list.len().to_string()),
+                ("all", &*order.len().to_string()),
             ];
             title = format!("{title} · {}", texts.fmt("tui.question.count", &numbers));
         }
@@ -577,7 +669,7 @@ impl App {
             return (String::new(), vec![gone], vec![close]);
         };
         let title = texts.fmt("tui.question.title", &[("login", &q.from)]);
-        let facts = facts(q, now_ms(), texts).into_iter();
+        let facts = facts(q, self.question_ends(q), now_ms(), texts).into_iter();
         let facts: Vec<String> = facts
             .map(|(word, value)| format!("{word} {value}"))
             .collect();
@@ -608,7 +700,11 @@ impl App {
         }
         let decide = |key: &str, decision| self.item(key, Action::Decide(q.id.clone(), decision));
         // First, so that Enter alone decides nothing.
-        let mut items = vec![self.item("tui.question.menu.later", Action::Later(q.id.clone()))];
+        let leave = match q.needs_owner() {
+            true => "tui.question.menu.later",
+            false => "tui.menu.close",
+        };
+        let mut items = vec![self.item(leave, Action::Later(q.id.clone()))];
         match &q.state {
             _ if deciding => {}
             State::Asked => {
@@ -758,9 +854,142 @@ mod tests {
         assert_eq!(state, Some(State::Answering(None)));
     }
 
+    fn rows(app: &App, area: Rect) -> String {
+        let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let draw = |f: &mut ratatui::Frame<'_>| super::super::view::render(app, f);
+        terminal.draw(draw).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+        (0..area.height)
+            .map(row)
+            .collect::<Vec<String>>()
+            .join("\n")
+    }
+
+    fn taken(id: &str) -> Value {
+        let mut q = question(id, "running");
+        (q["live"], q["stage"]) = (true.into(), "thinking".into());
+        q
+    }
+
+    /// Once the agent has the question nobody has to do anything: the card gives the terminal
+    /// back, and the bar says it once.
+    #[test]
+    fn the_card_leaves_once_the_agent_has_the_question() {
+        for language in ["en", "tr"] {
+            let (mut app, start) = (app(), Instant::now());
+            app.speak(Messages::for_language(language));
+            give(&mut app, &[question("r1", "delivered")], start);
+            click(&mut app, CardButton::Yes, start + SETTLE * 2);
+            let mut accepted = question("r1", "running");
+            app.questions
+                .decided("r1", Ok(question_in(&accepted)), start);
+            app.tick(start);
+            assert!(app.card(AREA).is_some(), "nobody knows yet whether it has");
+            accepted["queued"] = true.into();
+            give(&mut app, &[accepted], start);
+            app.tick(start);
+            assert!(app.card(AREA).is_some() && app.notice.is_none(), "it waits");
+            let bar = |app: &App| rows(app, AREA).lines().last().unwrap().to_owned();
+            assert!(!bar(&app).contains("@elif"));
+            let bell = give(&mut app, &[taken("r1")], start);
+            app.tick(start);
+            assert!(app.card(AREA).is_none() && !bell);
+            assert!(bar(&app).contains("@elif"), "{}", bar(&app));
+            // Its window is still there for whoever wants to look.
+            app.on_keys(b"\x02q", AREA);
+            assert!(window(&app).lines.iter().any(|l| l.contains("Bu ekran")));
+            app.overlay = None;
+            // What went wrong is on the card.
+            let mut failed = question("r1", "failed");
+            failed["detail"] = "timed_out".into();
+            assert!(give(&mut app, &[failed], start));
+            app.tick(start);
+            assert!(app.card(AREA).is_some());
+            assert!(!bar(&app).contains("@elif"), "it does not any more");
+        }
+    }
+
+    /// An agent can be busy for long, and its terminal is what the card stands on.
+    #[test]
+    fn a_question_that_waits_for_the_agent_does_not_keep_the_card() {
+        let (mut app, start) = (app(), Instant::now());
+        let mut queued = question("r1", "running");
+        queued["queued"] = true.into();
+        give(&mut app, std::slice::from_ref(&queued), start);
+        assert!(app.card(AREA).is_some());
+        assert_eq!(app.answering_text(), None, "the card says it");
+        give(&mut app, &[queued], start + Duration::from_secs(21));
+        assert!(app.card(AREA).is_none());
+        let said = app.answering_text();
+        assert_eq!(said.as_deref(), Some("Waits for your agent: @elif"));
+        // A click on it opens its window, which says what it waits for.
+        let screen = rows(&app, AREA);
+        let bar = screen.lines().last().unwrap();
+        let at = bar.find("Waits for").unwrap_or_else(|| panic!("{bar}"));
+        let press = MouseEvent {
+            kind: MouseKind::Press(MouseButton::Left),
+            col: u16::try_from(bar[..at].chars().count()).unwrap() + 2,
+            row: AREA.height - 1,
+            mods: 0,
+        };
+        app.on_mouse_at(press, AREA, start + Duration::from_secs(30));
+        let lines = window(&app).lines.join(" ");
+        assert!(
+            lines.contains("Waiting for your agent to be free"),
+            "{lines}"
+        );
+        app.overlay = None;
+        give(&mut app, &[question("r1", "draft")], start);
+        assert!(app.card(AREA).is_some(), "its answer waits for the owner");
+
+        // Not every tool lets see how far it is.
+        let mut app = self::app();
+        give(&mut app, &[question("r1", "running")], start);
+        assert!(app.card(AREA).is_some() && app.answering_text().is_none());
+        let later = start + Duration::from_secs(21);
+        give(&mut app, &[question("r1", "running")], later);
+        assert!(app.card(AREA).is_none());
+        let said = app.answering_text();
+        assert_eq!(said.as_deref(), Some("Your agent is answering @elif"));
+    }
+
+    /// The question ends with the share it came by, which can be long before its own day is over.
+    #[test]
+    fn the_card_says_the_earlier_end() {
+        let held = |id: &str, minutes: i64, unlimited: bool| -> weavr_client::Held {
+            let end = weavr_types::iso8601_utc(now_ms() + minutes * 60_000 + 30_000);
+            let end = (!unlimited).then_some(end);
+            serde_json::from_value(json!({"id": id, "session_id": "ses_1", "expires_at": end,
+                "unlimited": unlimited, "capabilities": ["ask"]}))
+            .unwrap()
+        };
+        let mut q = question("r1", "delivered");
+        q["grant_id"] = "grt_1".into();
+        for (held, en, tr) in [
+            (vec![held("grt_1", 58, false)], "58 min", "58 dakika"),
+            (vec![held("grt_1", 58 * 60, false)], "23 h", "23 saat"),
+            (vec![held("grt_1", 0, true)], "23 h", "23 saat"),
+            (vec![held("grt_2", 58, false)], "23 h", "23 saat"),
+        ] {
+            for (language, wanted) in [("en", en), ("tr", tr)] {
+                let mut app = app();
+                app.speak(Messages::for_language(language));
+                app.shares = super::super::shares::Shares::new(&held, &[], "2026-12-23T00:00:00Z");
+                give(&mut app, std::slice::from_ref(&q), Instant::now());
+                let card = app.card(AREA).unwrap();
+                let end = &card.rows[2].1;
+                assert!(end.contains(wanted), "{end}");
+                app.on_keys(b"\x02q", AREA);
+                assert!(window(&app).lines[0].contains(wanted));
+            }
+        }
+    }
+
     /// ADR-0013: the open agent's answer goes out by itself; its owner hears that and can read it.
     #[test]
-    fn an_answer_that_went_out_by_itself_is_told_and_leaves_the_card_after_a_while() {
+    fn an_answer_that_went_out_by_itself_is_told_in_one_line_that_opens_it() {
         let (mut app, start) = (app(), Instant::now());
         let live = |status: &str| {
             let mut q = question("r1", status);
@@ -782,10 +1011,32 @@ mod tests {
         assert!(!give(&mut app, &[live("running")], start));
         said(&app, "is answering");
         assert!(give(&mut app, &[live("answered")], start), "a bell");
-        said(&app, "went to @elif");
+        app.tick(start);
+        assert!(app.card(AREA).is_none(), "it asks for nothing");
+        let screen = rows(&app, AREA);
+        let sent = screen.lines().position(|l| l.contains("went to @elif"));
+        let row = u16::try_from(sent.unwrap_or_else(|| panic!("{screen}"))).unwrap();
         assert!(!give(&mut app, &[live("answered")], start), "once");
-        click(&mut app, CardButton::Read, start + Duration::from_secs(2));
+        app.tick(start);
+        assert_eq!(rows(&app, AREA).matches("went to @elif").count(), 1);
+        // Not beside the window that shows it.
+        let mut reader = self::app();
+        give(&mut reader, &[live("running")], start);
+        reader.on_keys(b"\x02q", AREA);
+        give(&mut reader, &[live("answered")], start);
+        reader.tick(start);
+        reader.overlay = None;
+        assert!(!rows(&reader, AREA).contains("went to @elif"));
+        let press = MouseEvent {
+            kind: MouseKind::Press(MouseButton::Left),
+            col: AREA.width - 20,
+            row,
+            mods: 0,
+        };
+        app.on_mouse_at(press, AREA, Instant::now() + Duration::from_secs(2));
         assert!(window(&app).lines.iter().any(|l| l == "Son satır."));
+        let choices: Vec<String> = window(&app).items.iter().map(|i| i.label.clone()).collect();
+        assert_eq!(choices, ["Close"], "nothing is left to decide later");
         app.on_keys(b"\r", AREA);
         assert!(app.card(AREA).is_none(), "read and closed");
         assert_eq!(app.questions.waiting(), 0);
@@ -895,7 +1146,7 @@ mod tests {
                 [
                     "From  @elif on elif-pc",
                     "For   api · may ask questions",
-                    "Ends  in 23 h",
+                    "Time  23 h left to answer",
                     "its answer goes to @elif",
                     "[Yes]",
                     "keyboard: Ctrl+B q",
@@ -906,7 +1157,7 @@ mod tests {
                 [
                     "Kimden  @elif · elif-pc",
                     "Nereye  api · soru sorabilir",
-                    "Süre    23 saat kaldı",
+                    "Süre    yanıt için 23 saat var",
                     "yanıtı @elif kişisine",
                     "[Evet]",
                     "klavye: Ctrl+B q",
@@ -968,7 +1219,7 @@ mod tests {
         let facts = &window(&app).lines[0];
         assert_eq!(
             facts,
-            "From @elif on elif-pc · For api · may ask questions · Ends in 23 h"
+            "From @elif on elif-pc · For api · may ask questions · Time 23 h left to answer"
         );
         assert_eq!(app.on_keys(b"\r", AREA), []);
         assert_eq!(app.questions.waiting(), 1);
@@ -1057,13 +1308,13 @@ mod tests {
         let mut running = question("r1", "running");
         running["stage"] = "tool".into();
         give(&mut app, &[running], start);
-        let card = app.card(AREA).unwrap();
-        assert!(
-            card.rows.iter().any(|(_, t)| t.contains("reading files")),
-            "what the agent is doing"
-        );
+        app.on_keys(b"\x02q", AREA);
+        let doing = |l: &String| l.contains("reading files");
+        assert!(window(&app).lines.iter().any(doing), "what it is doing");
+        app.overlay = None;
         assert!(give(&mut app, &[question("r1", "draft")], start), "ready");
         let later = start + Duration::from_secs(2);
+        app.a_while_later(AREA);
         assert!(click(&mut app, CardButton::Read, later).is_empty());
         let open = window(&app);
         for line in ["Üç alan zorunlu.", "Son satır."] {
@@ -1088,6 +1339,34 @@ mod tests {
         assert!(app.overlay.is_none() && app.card(AREA).is_none());
         give(&mut app, &[question("r1", "draft")], start);
         assert!(app.card(AREA).is_some(), "the answer is news");
+    }
+
+    /// @elif's was put aside, so the card is about @can's and says "Ctrl+B q".
+    #[test]
+    fn the_key_on_the_card_opens_the_question_on_the_card() {
+        let (mut app, start) = (app(), Instant::now());
+        let mut other = question("r2", "delivered");
+        other["from"] = "can".into();
+        give(&mut app, &[question("r1", "delivered"), other], start);
+        app.questions.put_aside("r1", start);
+        assert!(app.card(AREA).unwrap().title.contains("@can"));
+        app.on_keys(b"\x02q", AREA);
+        assert!(
+            window(&app).title.contains("@can"),
+            "{}",
+            window(&app).title
+        );
+        // Whom the owner's own words go to is said where they are written.
+        app.act(Action::OwnAnswer("r2".into()), AREA, &mut Vec::new());
+        let Some(Overlay::Input(input)) = &app.overlay else {
+            panic!("{:?}", app.overlay)
+        };
+        assert_eq!(input.title, "Your answer to @can");
+        // Put aside as well: the key still finds the one that waits longest.
+        app.overlay = None;
+        app.questions.put_aside("r2", start);
+        app.on_keys(b"\x02q", AREA);
+        assert!(window(&app).title.contains("@elif"));
     }
 
     #[test]
