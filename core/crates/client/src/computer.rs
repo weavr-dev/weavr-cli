@@ -1,10 +1,7 @@
-//! What a surface asks this computer itself: the time, the person's folder, and which AI tools
-//! their own `PATH` finds.
+//! What a surface asks this computer itself: the time and the person's folder.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use weavr_types::Provider;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
@@ -21,20 +18,4 @@ pub fn user_home() -> Option<PathBuf> {
         return Some(PathBuf::from(other));
     }
     directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
-}
-
-/// Whether `provider`'s program is on the PATH.
-pub fn installed(provider: Provider) -> bool {
-    let endings: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat"]
-    } else {
-        &[""]
-    };
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            endings
-                .iter()
-                .any(|end| dir.join(format!("{}{end}", provider.program())).is_file())
-        })
-    })
 }

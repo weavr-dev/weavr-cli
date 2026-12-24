@@ -22,6 +22,8 @@ struct Facts {
     id: &'static str,
     name: &'static str,
     program: &'static str,
+    /// Folders below the person's own that its installer uses and that no `PATH` names.
+    folders: &'static [&'static str],
     skills: Skills,
 }
 
@@ -49,24 +51,28 @@ impl Provider {
                 id: "claude-code",
                 name: "Claude Code",
                 program: "claude",
+                folders: &[".claude/local"],
                 skills: Skills::Own(crate::claude_dir),
             },
             Provider::Antigravity => Facts {
                 id: "antigravity",
                 name: "Antigravity",
                 program: "agy",
+                folders: &[],
                 skills: Skills::Shared,
             },
             Provider::OpenCode => Facts {
                 id: "opencode",
                 name: "OpenCode",
                 program: "opencode",
+                folders: &[".opencode/bin"],
                 skills: Skills::Shared,
             },
             Provider::Codex => Facts {
                 id: "codex",
                 name: "Codex",
                 program: "codex",
+                folders: &[],
                 skills: Skills::Shared,
             },
         }
@@ -85,6 +91,11 @@ impl Provider {
     /// The program the provider runs as.
     pub fn program(self) -> &'static str {
         self.facts().program
+    }
+
+    /// Where its installer may have put it although the `PATH` does not say so.
+    pub fn folders_in(self, home: &Path) -> Vec<PathBuf> {
+        self.facts().folders.iter().map(|f| home.join(f)).collect()
     }
 
     /// The folder of a person whose `skills` it reads.

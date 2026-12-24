@@ -76,6 +76,28 @@ pub struct Child {
     pub kind: Kind,
     /// What it was started for, or its command; `None` when only its number is known.
     pub name: Option<String>,
+    /// Names it for [`Work`]; `None` when there is nothing more to see of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl Child {
+    pub fn new(kind: Kind, name: Option<String>) -> Child {
+        let id = None;
+        Child { kind, name, id }
+    }
+}
+
+/// What one piece of background work was started for and what it did so far (`adapter-11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Work {
+    pub kind: Kind,
+    pub name: Option<String>,
+    /// The whole command, or the task of a subagent.
+    pub about: Option<String>,
+    /// The end of its output, or the steps of a subagent.
+    pub rows: Vec<String>,
+    pub running: bool,
 }
 
 /// What an agent is doing, as lists and teammates see it.

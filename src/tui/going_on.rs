@@ -18,7 +18,10 @@ const REMEMBERED: usize = 64;
 /// Several at once are worth a line; a single one has its button in its pane.
 const SEVERAL: usize = 2;
 /// What puts the line away, at its end.
-const CROSS: &str = " × ";
+pub(super) const CROSS: &str = " × ";
+
+/// A part of the line, and what a press on it does.
+pub(super) type Part = (String, Option<Action>);
 
 /// The line: its parts, and what a press on each does.
 struct Offer {
@@ -65,9 +68,39 @@ impl App {
     }
 
     fn offer(&self, area: Rect) -> Option<Offer> {
-        let count = self.offered().len();
         let panes = self.panes(area);
-        if count == 0 || self.overlay.is_some() || self.help || panes.height < 3 {
+        if self.overlay.is_some() || self.help || panes.height < 3 {
+            return None;
+        }
+        // One line at a time: conversations first, they were open a moment ago.
+        let ways = self.ways_to_go_on().or_else(|| self.teaching_line())?;
+        let long = |parts: &[Part]| parts.iter().map(|(text, _)| width(text)).sum::<u16>();
+        let room = panes.width.saturating_sub(2);
+        let parts = ways.into_iter().find(|parts| long(parts) <= room)?;
+        let wide = long(&parts);
+        let mut row = Rect::new(panes.right() - 1 - wide, panes.y + 1, wide, 1);
+        let card = self.card(area).map(|c| c.outer);
+        let taken = [card, self.note_rect(area), self.welcome_rect(area)];
+        while let Some(over) = taken.iter().flatten().find(|r| r.intersects(row)) {
+            row.y = over.bottom();
+        }
+        if row.y + 1 >= panes.bottom() {
+            return None;
+        }
+        let mut x = row.x;
+        let mut pieces = Vec::new();
+        for (text, does) in parts {
+            let rect = Rect::new(x, row.y, width(&text), 1);
+            x = rect.right();
+            pieces.push((rect, text, does));
+        }
+        Some(Offer { row, pieces })
+    }
+
+    /// The parts of the line that offers to go on, if there is something to go on with.
+    fn ways_to_go_on(&self) -> Option<Vec<Vec<Part>>> {
+        let count = self.offered().len();
+        if count == 0 {
             return None;
         }
         let texts = &self.texts;
@@ -89,34 +122,11 @@ impl App {
         full.extend(choose.map(|c| [space(), c]).into_iter().flatten());
         full.push(cross.clone());
         // With little room the longest way to say it goes first, the sentence last.
-        let ways = [
+        Some(vec![
             full,
             vec![say, all.clone(), cross.clone()],
             vec![space(), all, cross],
-        ];
-        let long = |parts: &[(String, Option<Action>)]| {
-            parts.iter().map(|(text, _)| width(text)).sum::<u16>()
-        };
-        let room = panes.width.saturating_sub(2);
-        let parts = ways.into_iter().find(|parts| long(parts) <= room)?;
-        let wide = long(&parts);
-        let mut row = Rect::new(panes.right() - 1 - wide, panes.y + 1, wide, 1);
-        let card = self.card(area).map(|c| c.outer);
-        let taken = [card, self.note_rect(area), self.welcome_rect(area)];
-        while let Some(over) = taken.iter().flatten().find(|r| r.intersects(row)) {
-            row.y = over.bottom();
-        }
-        if row.y + 1 >= panes.bottom() {
-            return None;
-        }
-        let mut x = row.x;
-        let mut pieces = Vec::new();
-        for (text, does) in parts {
-            let rect = Rect::new(x, row.y, width(&text), 1);
-            x = rect.right();
-            pieces.push((rect, text, does));
-        }
-        Some(Offer { row, pieces })
+        ])
     }
 
     /// Where the line is, so that nothing else is put there.

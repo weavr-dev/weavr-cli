@@ -117,8 +117,8 @@ pub enum Command {
         capabilities: Vec<String>,
         #[arg(long)]
         duration: Option<String>,
-        #[arg(long)]
-        auto_accept: bool,
+        #[arg(long, value_name = "WHAT")]
+        approve: Option<String>,
         #[arg(long)]
         team: Option<String>,
         #[arg(long)]

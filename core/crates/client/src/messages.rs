@@ -30,7 +30,9 @@ pub const PROTOCOL: u32 = 1;
 /// in [`Response::Ended`]; panes keep the agents that ended with the service.
 ///
 /// 5: [`Request::OrderWorkspaces`]; the place of a workspace in a [`WorkspaceView`].
-pub const CONTRACT: u32 = 6;
+///
+/// 7: [`Request::Work`]; ids of background work in a [`StageView`].
+pub const CONTRACT: u32 = 7;
 
 /// Written by the running service to `daemon.json`; readable only by its user (K-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +197,11 @@ pub enum Request {
     /// (`adapter-2`); [`Response::Stages`] has stages and what each still runs in the
     /// background, with its name, never other screen text (A-7).
     Stages,
+    /// What the background work with this id, from [`Request::Stages`], did so far
+    /// (`adapter-11`): [`Response::Work`], or [`Response::NotFound`].
+    Work {
+        id: String,
+    },
     /// Teammates' questions that wait for the owner, are being answered, or ended just now
     /// (`conversation-2`), oldest first; [`Response::Questions`].
     Questions,
@@ -373,7 +380,8 @@ pub enum Request {
         /// The team's name as its person typed it.
         confirm_name: String,
     },
-    /// The grants this computer made, from the service's own copy: no network.
+    /// The grants this computer made, from the service's own copy: no network. Their approval mode
+    /// always reads `manual` here; [`Request::Grants`] has the real one.
     SharesHere,
     /// The agents in this computer's running sessions; [`Response::Agents`].
     Agents,
@@ -612,6 +620,9 @@ pub enum Response {
     },
     Stages {
         stages: Vec<StageView>,
+    },
+    Work {
+        work: weavr_types::Work,
     },
     Questions {
         questions: Vec<QuestionView>,

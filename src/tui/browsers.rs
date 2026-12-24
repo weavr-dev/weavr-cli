@@ -775,7 +775,7 @@ mod tests {
         let mut app = app();
         let _ = app.browsers_told(Some(RemoteStatus::default()));
         app.on_keys(b"\x02s", AREA);
-        app.on_keys("\x1b[B".repeat(8).as_bytes(), AREA);
+        app.on_keys("\x1b[B".repeat(9).as_bytes(), AREA);
         app.on_keys(b"\r", AREA);
         app.a_while_later(AREA);
         assert_eq!(app.on_keys(b"\r", AREA), [Effect::TurnBrowsersOn]);

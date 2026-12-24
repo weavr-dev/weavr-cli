@@ -1,6 +1,5 @@
 //! Starting a terminal: what runs in it, where it opens, and the window that asks for both.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
@@ -72,34 +71,6 @@ pub struct New {
     pub alias: Option<String>,
     pub cwd: PathBuf,
     pub size: (u16, u16),
-}
-
-/// The file `tool` starts from, on a `PATH` like this one.
-fn find_on(path: &OsStr, tool: Provider) -> Option<PathBuf> {
-    let endings: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat"]
-    } else {
-        &[""]
-    };
-    // A shell would read these in a folder's name as its own signs.
-    let plain = |p: &Path| {
-        !p.to_string_lossy()
-            .contains(['&', '|', '<', '>', '^', '%', '"'])
-    };
-    let folders = std::env::split_paths(path);
-    folders
-        .filter(|f| f.is_absolute() && plain(f))
-        .flat_map(|f| {
-            let program = tool.program();
-            endings
-                .iter()
-                .map(move |end| f.join(format!("{program}{end}")))
-        })
-        .find(|file| file.is_file())
-}
-
-pub fn find(tool: Provider) -> Option<PathBuf> {
-    find_on(&std::env::var_os("PATH")?, tool)
 }
 
 /// Where a new terminal opens.
@@ -760,26 +731,6 @@ mod tests {
             let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
             assert!(tool.program().chars().all(plain), "{}", tool.program());
         }
-    }
-
-    #[test]
-    fn a_tool_is_found_on_the_path_and_nowhere_near() {
-        let home = tempfile::tempdir().unwrap();
-        let end = if cfg!(windows) { ".cmd" } else { "" };
-        let folder = |name: &str| {
-            let folder = home.path().join(name);
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join(format!("claude{end}")), "").unwrap();
-            folder
-        };
-        let [odd, good, later] = ["R&D", "my tools", "later"].map(folder);
-        let path = |folders: &[&Path]| std::env::join_paths(folders).unwrap();
-        let found = |folders: &[&Path]| find_on(&path(folders), Provider::ClaudeCode);
-        let wanted = good.join(format!("claude{end}"));
-        assert_eq!(found(&[&odd, &good, &later]), Some(wanted));
-        // Never from the folder one happens to be in.
-        assert_eq!(found(&[Path::new("."), Path::new("bin")]), None);
-        assert_eq!(find_on(&path(&[&good]), Provider::Codex), None);
     }
 
     #[test]

@@ -64,7 +64,7 @@ impl App {
             for (i, child) in agent.children.iter().enumerate() {
                 let branch = branch(i, agent.children.len());
                 let label = format!("{branch} {}", self.child_label(child));
-                items.push(Item::new(label, show()));
+                items.push(Item::new(label, Action::LookAt(id.clone(), child.clone())));
             }
         }
         let mut lines = Vec::new();
@@ -130,10 +130,7 @@ mod tests {
     const THERE: &str = "C:/proje/sunucu";
 
     fn child(kind: Kind, name: &str) -> Child {
-        Child {
-            kind,
-            name: (!name.is_empty()).then(|| name.to_owned()),
-        }
+        Child::new(kind, (!name.is_empty()).then(|| name.to_owned()))
     }
 
     fn sample(session: char, folder: &str, alias: &str, agent: &str, stage: Stage) -> Sample {
@@ -261,6 +258,25 @@ mod tests {
         assert_eq!(click(&mut app, Target::Terminal(1)), [Effect::SaveLayout]);
         assert_eq!(app.layout.active_tab, 1);
         assert_eq!(app.session_in(app.focused_pane().unwrap()), Some(&sid('b')));
+    }
+
+    /// `adapter-11` AC-1: in the column and in the list.
+    #[test]
+    fn a_click_on_work_that_can_be_looked_into_opens_its_window() {
+        let mut app = app();
+        let mut api = sample('a', HERE, "api", "Claude Code", Stage::Idle);
+        let id = Some("b1".to_owned());
+        api.background = Some(vec![Child {
+            id,
+            ..child(Kind::Shell, "Build")
+        }]);
+        app.agents.observe(vec![api]);
+        let asks = [Effect::LookAt { id: "b1".into() }];
+        assert_eq!(click(&mut app, Target::Work(0, 0)), asks);
+        assert!(app.looked_at().is_some());
+        app.overlay = None;
+        app.on_keys(b"\x02a", area(24));
+        assert_eq!(app.on_keys(b"\x1b[B\r", area(24)), asks);
     }
 
     #[test]

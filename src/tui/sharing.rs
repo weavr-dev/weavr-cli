@@ -7,7 +7,7 @@ use weavr_types::{ApprovalMode, Capability, Scope};
 use super::app::{App, Effect};
 use super::form::{Does, Form, Row, Said};
 use super::overlay::{Action, Item, Overlay, Page};
-use crate::access::consequences;
+use crate::access::{APPROVALS, approval_means, approves, consequences};
 use crate::commands::printable;
 use crate::ipc::{Request, ShareWhat};
 use crate::team::{Overview, TeamShare};
@@ -38,8 +38,8 @@ pub struct ShareForm {
     length: usize,
     /// They may ask the agent, not only see the session.
     asks: bool,
-    /// Questions reach the agent without the owner's yes.
-    automatic: bool,
+    /// What the owner approves then: an index of [`APPROVALS`].
+    approval: usize,
     /// What was asked for and is not answered yet, as the notice names it.
     busy: Option<String>,
     pub error: Option<String>,
@@ -52,7 +52,7 @@ pub enum Choice {
     Who(Option<String>),
     Length(usize),
     Asks,
-    Automatic,
+    Approval(usize),
 }
 
 impl ShareForm {
@@ -63,7 +63,7 @@ impl ShareForm {
             who: None,
             length: 0,
             asks: true,
-            automatic: false,
+            approval: 1,
             busy: None,
             error: None,
         }
@@ -76,7 +76,15 @@ impl ShareForm {
             Choice::Who(who) => self.who = team.map(|team| (team, who)),
             Choice::Length(i) => self.length = i,
             Choice::Asks => self.asks = !self.asks,
-            Choice::Automatic => self.automatic = !self.automatic,
+            Choice::Approval(i) => self.approval = i,
+        }
+    }
+
+    /// Who may not ask gives nothing to approve.
+    fn mode(&self) -> ApprovalMode {
+        match self.asks {
+            true => APPROVALS[self.approval].1,
+            false => ApprovalMode::Manual,
         }
     }
 }
@@ -180,11 +188,7 @@ impl App {
             what,
             capabilities,
             duration_secs: LENGTHS[form.length].0,
-            mode: if form.asks && form.automatic {
-                ApprovalMode::AutoAccept
-            } else {
-                ApprovalMode::Manual
-            },
+            mode: form.mode(),
             team: Some(team),
         };
         if let Some(form) = &mut self.share {
@@ -303,14 +307,10 @@ impl App {
             row("tui.share.length", length.clone(), lengths),
             row("tui.share.may", may, either(form.asks, Choice::Asks)),
         ];
-        let automatic = form.asks && form.automatic;
+        let mode = form.mode();
         if form.asks {
-            let accept = texts.get(match automatic {
-                true => "tui.share.accept_auto",
-                false => "tui.share.accept_ask",
-            });
-            let does = either(automatic, Choice::Automatic);
-            rows.push(row("tui.share.accept", accept, does));
+            let does = turn(form.approval, APPROVALS.len(), &Choice::Approval);
+            rows.push(row("tui.share.approve", approves(texts, mode), does));
         }
         rows.push(button("tui.button.cancel", Action::Dismiss));
         let Some(who) = chosen else {
@@ -347,10 +347,11 @@ impl App {
             }),
         ];
         if form.asks {
-            said.push(part(match automatic {
-                true => "tui.share.can_ask_alone",
-                false => "tui.share.can_ask",
-            }));
+            said.push(part("tui.share.can_ask"));
+            // Nobody looks at a question first: that is said like every wide choice.
+            let wide = matches!(mode, ApprovalMode::AutoIntake | ApprovalMode::Auto);
+            let text = approval_means(texts, mode);
+            said.push(Said { text, wide });
         }
         said.extend([say("tui.share.cannot"), part("tui.share.cannot_watch")]);
         if !form.asks {
@@ -360,7 +361,7 @@ impl App {
         if !endless {
             said.push(say("tui.share.ends"));
         }
-        let wide = consequences(texts, who.is_none(), what, endless, automatic);
+        let wide = consequences(texts, who.is_none(), what, endless);
         said.extend(wide.into_iter().map(|text| Said { text, wide: true }));
         if let (true, ShareWhat::Session(id)) = (form.asks, what)
             && self.agents.none_in(id)
@@ -531,7 +532,7 @@ mod tests {
             "With: @elif",
             "For: 1 hour",
             "May: see it and ask its agent",
-            "Questions: ask me each time",
+            "You approve: each question",
         ] {
             assert!(items.contains(&row.to_owned()), "{row}: {items:?}");
         }
@@ -550,7 +551,7 @@ mod tests {
         act(&mut app, Action::Choose(Choice::Who(None)));
         act(&mut app, Action::Choose(Choice::Place(1)));
         act(&mut app, Action::Choose(Choice::Length(4)));
-        act(&mut app, Action::Choose(Choice::Automatic));
+        act(&mut app, Action::Choose(Choice::Approval(3)));
         let (lines, items) = window(&app);
         let all = lines.join("\n");
         for said in [
@@ -574,7 +575,7 @@ mod tests {
                 what: ShareWhat::Workspace("C:/proje".into()),
                 capabilities: vec![Capability::Discover, Capability::Status, Capability::Ask],
                 duration_secs: None,
-                mode: ApprovalMode::AutoAccept,
+                mode: ApprovalMode::Auto,
                 team: Some("team_1".into()),
             }
         );
@@ -668,7 +669,10 @@ mod tests {
         // Only seeing: the row about questions is gone, and so is what it said.
         app.on_keys(b"\x1b[B\x1b[D", AREA);
         let (lines, rows) = window(&app);
-        assert!(!rows.iter().any(|r| r.starts_with("Questions")), "{rows:?}");
+        assert!(
+            !rows.iter().any(|r| r.starts_with("You approve")),
+            "{rows:?}"
+        );
         assert!(lines.contains(&"  ask an agent".to_owned()), "{lines:?}");
         let effects = app.on_keys(b"\x1b[B\x1b[C\r", AREA);
         assert!(matches!(effects[..], [Effect::Share { .. }]), "{effects:?}");
@@ -708,13 +712,40 @@ mod tests {
     }
 
     #[test]
-    fn seeing_only_never_carries_automatic_acceptance_along() {
+    fn the_owner_chooses_at_which_step_they_are_asked() {
         let mut app = app();
         act(&mut app, Action::OpenShare(places()));
-        act(&mut app, Action::Choose(Choice::Automatic));
+        for (at, value, said, wide) in [
+            (0, "each question and each answer", "asked twice", false),
+            (1, "each question", "goes back by itself", false),
+            (2, "each answer", "can lead it to use a tool", true),
+            (3, "nothing", "before you have seen them", true),
+        ] {
+            act(&mut app, Action::Choose(Choice::Approval(at)));
+            assert!(
+                window(&app).1.contains(&format!("You approve: {value}")),
+                "{value}"
+            );
+            let Some(Overlay::Form(form)) = &app.overlay else {
+                panic!("no window")
+            };
+            let mut lines = form.said.iter();
+            assert!(
+                lines.any(|s| s.text.contains(said) && s.wide == wide),
+                "{value}: {:?}",
+                form.said
+            );
+        }
+    }
+
+    #[test]
+    fn seeing_only_never_carries_an_open_step_along() {
+        let mut app = app();
+        act(&mut app, Action::OpenShare(places()));
+        act(&mut app, Action::Choose(Choice::Approval(3)));
         act(&mut app, Action::Choose(Choice::Asks));
         let (lines, items) = window(&app);
-        assert!(!items.iter().any(|i| i.starts_with("Questions")));
+        assert!(!items.iter().any(|i| i.starts_with("You approve")));
         assert!(!lines.join(" ").contains("without asking you"));
         let effects = act(&mut app, Action::ShareNow);
         let [Effect::Share { request, .. }] = &effects[..] else {

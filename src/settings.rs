@@ -31,6 +31,9 @@ pub struct Settings {
     /// them was put away.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_continued: Vec<String>,
+    /// Agents without the Weavr skill are not offered it (`adapter-12`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_skill_offer: bool,
     /// The card of the first run has been seen.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub welcomed: bool,
@@ -74,6 +77,7 @@ mod tests {
             no_column: true,
             f1_to_programs: true,
             not_continued: vec!["ses_1".into()],
+            no_skill_offer: true,
             welcomed: true,
         };
         chosen.save(&paths).unwrap();

@@ -35,6 +35,7 @@ pub mod questions;
 pub mod shares;
 pub mod sharing;
 pub mod shown;
+mod teaching;
 #[cfg(test)]
 mod testing;
 pub mod theme;
@@ -46,6 +47,7 @@ pub mod view;
 pub mod watch;
 mod watching;
 pub mod welcome;
+mod work;
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read};
@@ -458,6 +460,8 @@ enum Report {
     },
     Team(Result<Overview, String>),
     Agents(Vec<Sample>),
+    /// What a piece of background work did so far; `None` when the service does not know it.
+    Work(String, Option<weavr_types::Work>),
     /// The open questions, as the service lists them.
     Questions(Vec<QuestionView>),
     /// The questions this computer sent.
@@ -538,7 +542,7 @@ impl Service<'_> {
             let (tell, told) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
                 let all = weavr_types::Provider::ALL.into_iter();
-                let _ = tell.send(all.filter(|p| launch::find(*p).is_some()).collect());
+                let _ = tell.send(all.filter(|p| weavr_client::find(*p).is_some()).collect());
             });
             let found = told.await.unwrap_or_default();
             // On a connection of its own, so that nothing waits for it. An older service does
@@ -807,9 +811,19 @@ impl Service<'_> {
             Report::Agents(samples) => {
                 let news = app.agents_seen(samples, std::time::Instant::now());
                 app.refresh_share();
+                if app.looks_for_skill() {
+                    app.skill = crate::skill::places().unwrap_or_default();
+                }
+                if let Some(id) = app.looked_at() {
+                    watching::look_at(self.paths.clone(), self.reports.clone(), id.to_owned());
+                }
                 if news && !app.settings.quiet {
                     ring();
                 }
+                return;
+            }
+            Report::Work(id, work) => {
+                app.work_came(&id, work);
                 return;
             }
             Report::Questions(list) => {
@@ -1312,7 +1326,7 @@ impl Service<'_> {
                     };
                     let mut found = PathBuf::new();
                     if let What::Tool(tool) = what {
-                        let Some(file) = launch::find(tool) else {
+                        let Some(file) = weavr_client::find(tool) else {
                             let tool = [("tool", tool.name())];
                             app.tell(app.texts.fmt("tui.launch.gone", &tool));
                             app.start_failed(pane);
@@ -1521,6 +1535,9 @@ impl Service<'_> {
                     });
                 }
                 Effect::AnswerRead { id } => self.answer_read(id).await,
+                Effect::LookAt { id } => {
+                    watching::look_at(self.paths.clone(), self.reports.clone(), id);
+                }
                 Effect::TakeBack { id } => {
                     let request = Request::CancelRequest {
                         request_id: id.clone(),
@@ -1593,15 +1610,21 @@ impl Service<'_> {
                     app.refresh_page();
                 }
                 Effect::Skill { install } => {
-                    let done = match install {
-                        true => crate::skill::install(&app.skill, false),
-                        false => crate::skill::remove(&app.skill, false),
-                    };
-                    if let Err(e) = done {
-                        let detail = e.to_string();
-                        app.tell(app.texts.fmt("error.unexpected", &[("detail", &detail)]));
-                    }
+                    // As it is now: a person may have changed a copy since it was looked at.
+                    let done = crate::skill::places().and_then(|places| match install {
+                        true => crate::skill::install(&places, false).map(drop),
+                        false => crate::skill::remove(&places, false).map(drop),
+                    });
                     app.skill = crate::skill::places().unwrap_or_default();
+                    match done {
+                        Err(e) => {
+                            let detail = e.to_string();
+                            app.tell(app.texts.fmt("error.unexpected", &[("detail", &detail)]));
+                        }
+                        // The window of the integrations says it by itself.
+                        Ok(()) if install && app.overlay.is_none() => app.tell_taught(),
+                        Ok(()) => {}
+                    }
                     app.refresh_page();
                 }
                 Effect::Quit => return Ok(true),

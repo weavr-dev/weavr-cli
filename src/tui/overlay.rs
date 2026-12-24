@@ -27,6 +27,8 @@ use crate::team::{ShownTeam, TeamShare};
 
 /// Widest a centred window gets, border included.
 const MAX_WIDTH: u16 = 72;
+/// The widest window with the output of a program.
+const WIDE: u16 = 120;
 const MIN_WIDTH: u16 = 44;
 /// Closes a window; the same sign as a pane has.
 pub(super) const CLOSE: &str = "[x]";
@@ -159,6 +161,8 @@ pub enum Page {
     /// The questions this computer sent, and one of them.
     Asked,
     Answer,
+    /// What an agent runs in the background.
+    Work,
     /// Remote access for the person's own browsers, and pairing one.
     Browsers,
     PairBrowser,
@@ -250,6 +254,8 @@ pub enum Action {
     /// Every tab in which nothing runs.
     CloseEndedTabs,
     NoneContinues,
+    /// Puts the line that offers the skill away until Weavr is opened again.
+    TeachLater,
     RenameTab(usize),
     CloseTab(usize),
     /// Puts the tab at the first place at the second.
@@ -267,7 +273,11 @@ pub enum Action {
     /// Goes to a terminal, in whichever workspace it is.
     GoTo(SessionId),
     GoToTab(usize),
+    /// Opens the window of an agent's background work, or goes to its terminal.
+    LookAt(SessionId, weavr_types::Child),
     ToggleF1,
+    /// Whether agents without the Weavr skill are offered it.
+    ToggleSkillOffer,
     /// Weavr's own version, in the settings.
     ShowUpdates,
     /// What the mouse does, in the help.
@@ -355,8 +365,11 @@ pub struct Panel {
     pub lines: Vec<String>,
     pub items: Vec<Item>,
     pub selected: usize,
-    /// Rows of the text scrolled past, when it does not fit.
+    /// Rows of the text scrolled past, when it does not fit; past its end it stays at the end
+    /// when more is added.
     pub scroll: usize,
+    /// Takes the width there is: for the output of programs.
+    pub wide: bool,
 }
 
 /// Leaves out the text: it can be a pairing code.
@@ -508,6 +521,7 @@ impl Panel {
         let wanted = widest.max(text) + 2;
         let wanted = match self.at {
             Some(_) => wanted.min(MAX_WIDTH.max(widest + 2)),
+            None if self.wide => WIDE.min(area.width.saturating_sub(4)),
             None => wanted.clamp(MIN_WIDTH, MAX_WIDTH),
         };
         let outer_width = wanted.min(area.width);
@@ -595,8 +609,10 @@ impl Panel {
         let shown = self.rects(area);
         let rows = rows.unwrap_or(shown.page.max(1));
         let from = self.scroll.min(shown.furthest);
-        self.scroll = if down {
-            (from + rows).min(shown.furthest)
+        self.scroll = if down && shown.furthest > 0 && from + rows >= shown.furthest {
+            usize::MAX
+        } else if down {
+            from.saturating_add(rows).min(shown.furthest)
         } else {
             from.saturating_sub(rows)
         };

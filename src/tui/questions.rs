@@ -83,6 +83,8 @@ pub struct Question {
     pub state: State,
     /// How its session's agent can be asked.
     way: Option<QuestionWay>,
+    /// Its owner reads the answer before it goes.
+    approve_answer: bool,
     /// When it ends unanswered; 0 in a record that does not say. It ends with the grant it came
     /// by, too.
     expires_ms: i64,
@@ -188,6 +190,7 @@ fn shown(view: &QuestionView) -> Option<Question> {
         text: view.question.clone(),
         state,
         way: view.way,
+        approve_answer: view.approve_answer,
         expires_ms: view.expires_ms,
         grant_id: view.grant_id.clone(),
         from_screen: view.detail.as_deref() == Some("from_screen"),
@@ -246,9 +249,9 @@ fn state_text(q: &Question, deciding: bool, texts: &Messages) -> String {
     match &q.state {
         State::Asked => {
             let key = match q.way {
-                Some(QuestionWay::Copy) => "tui.question.ask_copy",
                 Some(QuestionWay::Yourself) => "tui.question.ask_yourself",
                 Some(QuestionWay::None) => "tui.question.ask_none",
+                _ if q.approve_answer => "tui.question.ask_read",
                 _ => "tui.question.ask",
             };
             let ask = texts.fmt(key, &[login[0], ("alias", &q.alias)]);
@@ -1100,7 +1103,6 @@ mod tests {
     fn the_card_says_where_the_question_would_go() {
         for (way, what) in [
             ("live", "permissions you gave it"),
-            ("copy", "You read the answer before"),
             ("yourself", "write the answer yourself"),
             ("none", "No agent is open in api"),
         ] {
@@ -1111,6 +1113,21 @@ mod tests {
             let rows = app.card(AREA).unwrap().rows;
             let text: Vec<String> = rows.into_iter().map(|(_, t)| t).collect();
             assert!(text.join(" ").contains(what), "{way}: {text:?}");
+        }
+    }
+
+    /// `policy-3`: before saying yes its owner knows whether the answer then goes by itself.
+    #[test]
+    fn the_card_says_whether_the_answer_is_read_first() {
+        for (reads, what) in [(true, "You read its answer"), (false, "by itself")] {
+            let mut app = app();
+            let mut q = question("r1", "delivered");
+            q["way"] = "live".into();
+            q["approve_answer"] = reads.into();
+            give(&mut app, &[q], Instant::now());
+            let rows = app.card(AREA).unwrap().rows;
+            let text: Vec<String> = rows.into_iter().map(|(_, t)| t).collect();
+            assert!(text.join(" ").contains(what), "{reads}: {text:?}");
         }
     }
 
