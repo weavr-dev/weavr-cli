@@ -24,7 +24,7 @@ jobs:
       matrix:
         include:
           # No separate runtime to install. For every step, so that nothing is built twice.
-          - { system: windows-latest, python: python, flags: "-C target-feature=+crt-static" }
+          - { system: "${{ github.actor == vars.WINDOWS_RUNNER_FOR && vars.WINDOWS_RUNNER || 'windows-latest' }}", python: python, flags: "-C target-feature=+crt-static" }
           # LINUX_RUNNER, a variable of the repository, names a machine of our own.
           - { system: "${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}", python: python3, flags: "" }
     runs-on: ${{ matrix.system }}
@@ -44,8 +44,15 @@ jobs:
           touch "$WEAVR_CACHE/build/cli"
           ln -sfn "$WEAVR_CACHE/build/cli" target
 
+      - name: What was built last time
+        if: runner.environment != 'github-hosted' && runner.os == 'Windows'
+        run: |
+          mkdir -p "$WEAVR_CACHE/build/cli"
+          touch "$WEAVR_CACHE/build/cli"
+          MSYS_NO_PATHCONV=1 cmd /c mklink /J target "$(cygpath -w "$WEAVR_CACHE/build/cli")"
+
       - uses: Swatinem/rust-cache@v2
-        if: matrix.system != vars.LINUX_RUNNER
+        if: runner.environment == 'github-hosted'
 
       - name: Format and lints
         run: |
