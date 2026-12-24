@@ -25,7 +25,8 @@ jobs:
         include:
           # No separate runtime to install. For every step, so that nothing is built twice.
           - { system: windows-latest, python: python, flags: "-C target-feature=+crt-static" }
-          - { system: ubuntu-latest, python: python3, flags: "" }
+          # LINUX_RUNNER, a variable of the repository, names a machine of our own.
+          - { system: "${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}", python: python3, flags: "" }
     runs-on: ${{ matrix.system }}
     env:
       RUSTFLAGS: ${{ matrix.flags }}
@@ -35,7 +36,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: What was built last time
+        if: vars.LINUX_RUNNER != '' && matrix.system == vars.LINUX_RUNNER
+        run: |
+          [ -n "$WEAVR_CACHE" ] || exit 0
+          mkdir -p "$WEAVR_CACHE/build/cli"
+          touch "$WEAVR_CACHE/build/cli"
+          ln -sfn "$WEAVR_CACHE/build/cli" target
+
       - uses: Swatinem/rust-cache@v2
+        if: matrix.system != vars.LINUX_RUNNER
 
       - name: Format and lints
         run: |
