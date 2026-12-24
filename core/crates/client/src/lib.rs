@@ -60,7 +60,7 @@ mod start;
 pub mod transport;
 mod watched;
 
-pub use account::{Account, account_file, load_account};
+pub use account::{Account, account_file, is_safe_address, load_account};
 pub use attach::{AttachError, AttachEvent, AttachReader, AttachWriter, Attached};
 pub use computer::{installed, now_ms, user_home};
 pub use connection::{
@@ -69,9 +69,9 @@ pub use connection::{
 };
 pub use grants::{Held, grants_file, held_grants, question_ends};
 pub use messages::{
-    AgentAnswer, AgentView, Asker, CONTRACT, DaemonFile, FeatureView, LinkState, PROTOCOL,
-    PairCode, PairState, RelayError, RemoteBrowser, RemoteConnected, RemoteCut, RemoteStatus,
-    Request, Response, SessionView, ShareWhat, UpdateView, WorkspaceView,
+    AgentAnswer, AgentView, Asker, CONTRACT, DaemonFile, FeatureView, LinkState, OtherTool,
+    PROTOCOL, PairCode, PairState, RelayError, RemoteBrowser, RemoteConnected, RemoteCut,
+    RemoteStatus, Request, Response, SessionView, ShareWhat, UpdateView, WorkspaceView,
 };
 pub use paths::StatePaths;
 pub use start::{

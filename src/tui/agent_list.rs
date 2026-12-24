@@ -112,6 +112,7 @@ impl App {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use crate::tui::hits::Target;
+    use crate::tui::testing::sid;
     use std::path::PathBuf;
 
     use ratatui::Terminal;
@@ -124,10 +125,6 @@ mod tests {
     use super::super::keys::{MouseButton, MouseEvent, MouseKind};
     use super::super::watch::Sample;
     use super::*;
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     const HERE: &str = "C:/proje/arayüz";
     const THERE: &str = "C:/proje/sunucu";
@@ -161,7 +158,6 @@ mod tests {
         app.set_workspaces(vec![Workspace {
             path: THERE.into(),
             title: None,
-            running: 1,
             place: None,
         }]);
         let mut api = sample('a', HERE, "api", "Claude Code", Stage::Idle);

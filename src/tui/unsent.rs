@@ -146,17 +146,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing;
     use std::time::{Duration, Instant};
 
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use weavr_types::{Layout, SessionId};
 
     use super::super::app::Effect;
     use super::super::keys::{MouseButton, MouseEvent, MouseKind};
     use super::super::overlay::{Overlay, Page};
-    use super::super::view;
+
     use super::*;
     use crate::messages::Messages;
 
@@ -182,11 +181,8 @@ mod tests {
         app
     }
 
-    fn screen(app: &App, (wide, high): (u16, u16)) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(wide, high)).unwrap();
-        terminal.draw(|f| view::render(app, f)).unwrap();
-        let cells = terminal.backend().buffer().content().iter();
-        cells.map(|c| c.symbol()).collect()
+    fn screen(app: &App, size: (u16, u16)) -> String {
+        testing::rows(app, size).concat()
     }
 
     fn click(app: &mut App, text: &str) -> Vec<Effect> {

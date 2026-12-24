@@ -68,6 +68,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing::sid;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -79,10 +80,6 @@ mod tests {
     use super::*;
 
     const AREA: Rect = Rect::new(0, 0, 120, 35);
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     fn numbered(n: u32) -> String {
         match n {

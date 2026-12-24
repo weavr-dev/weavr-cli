@@ -10,13 +10,16 @@ use crate::TeamAction;
 use crate::account::Account;
 use crate::commands::{
     EXIT_REFUSED, EXIT_UNREACHABLE, EXIT_USAGE, Failure, Outcome, account_failure, account_here,
-    ask, call, confirmed, connect_failure, failure, interactive, print_json, print_lost_notice,
+    ask, call, confirm, connect_failure, failure, interactive, print_json, print_lost_notice,
     printable, remote_failure, text_field, unexpected, unknown_to_service,
 };
 use crate::ipc::{self, Connection, Request, Response};
 use crate::messages::Messages;
 use crate::paths::StatePaths;
 use crate::remote::RemoteError;
+
+/// What a script is told that left out `--yes`.
+const NEEDS_YES: &str = "error.confirm_team";
 
 /// The logged-in account and the service, which asks its relay.
 struct Api {
@@ -185,10 +188,16 @@ fn team_failure(m: &Messages, server: &str, e: RemoteError) -> Failure {
     }
 }
 
+/// The seconds of a duration a person wrote.
+pub(crate) fn duration(m: &Messages, text: &str) -> Result<i64, Failure> {
+    let refused = || m.fmt("error.duration", &[("value", &printable(text))]);
+    duration_secs(text).ok_or_else(|| failure(EXIT_USAGE, refused()))
+}
+
 /// `24h`, `7d`, `30m`, `90s` → seconds.
-pub(crate) fn duration_secs(text: &str) -> Option<i64> {
+fn duration_secs(text: &str) -> Option<i64> {
     let text = text.trim();
-    // Split before the last character, whatever its width (review: "5ö" must not panic).
+    // Split before the last character, whatever its width ("5ö" must not panic).
     let (at, unit) = text.char_indices().last()?;
     let n: i64 = text[..at].parse().ok().filter(|n| *n > 0)?;
     let scale = match unit {
@@ -357,20 +366,20 @@ pub async fn run(paths: &StatePaths, m: &Messages, action: TeamAction, program: 
             let found = api.find(m, team.as_deref(), Some(&login)).await?;
             let who = printable(&text_field(&found.member, "login"));
             let name = printable(&text_field(&found.team, "name"));
-            let args = [("login", who), ("team", name)];
-            confirm(m, yes, &fmt_owned(m, "prompt.team_remove", &args))?;
+            let args = [("login", &*who), ("team", &*name)];
+            confirm(m, yes, (NEEDS_YES, "prompt.team_remove"), &args)?;
             let request = Request::TeamRemove {
                 team: found.id,
                 member: text_field(&found.member, "account_id"),
             };
             api.ask(m, "", request).await?;
-            println!("{}", fmt_owned(m, "team.removed", &args));
+            println!("{}", m.fmt("team.removed", &args));
             Ok(())
         }
         TeamAction::Leave { yes, team } => {
             let found = api.find(m, team.as_deref(), None).await?;
             let name = printable(&text_field(&found.team, "name"));
-            confirm(m, yes, &m.fmt("prompt.team_leave", &[("team", &name)]))?;
+            confirm(m, yes, (NEEDS_YES, "prompt.team_leave"), &[("team", &name)])?;
             api.ask(m, "", Request::TeamLeave { team: found.id })
                 .await?;
             println!("{}", m.fmt("team.left", &[("team", &name)]));
@@ -380,14 +389,14 @@ pub async fn run(paths: &StatePaths, m: &Messages, action: TeamAction, program: 
             let found = api.find(m, team.as_deref(), Some(&login)).await?;
             let who = printable(&text_field(&found.member, "login"));
             let name = printable(&text_field(&found.team, "name"));
-            let args = [("login", who), ("team", name)];
-            confirm(m, yes, &fmt_owned(m, "prompt.team_transfer", &args))?;
+            let args = [("login", &*who), ("team", &*name)];
+            confirm(m, yes, (NEEDS_YES, "prompt.team_transfer"), &args)?;
             let request = Request::TeamTransfer {
                 team: found.id,
                 member: text_field(&found.member, "account_id"),
             };
             api.ask(m, "", request).await?;
-            println!("{}", fmt_owned(m, "team.transferred", &args));
+            println!("{}", m.fmt("team.transferred", &args));
             Ok(())
         }
         TeamAction::Rename { name, team } => {
@@ -658,15 +667,8 @@ async fn invite(
     if login.is_some() == open {
         return Err(failure(EXIT_USAGE, m.get("error.invite_who")));
     }
-    let expires_in_secs = match expires.as_deref() {
-        None => None,
-        Some(text) => Some(duration_secs(text).ok_or_else(|| {
-            failure(
-                EXIT_USAGE,
-                m.fmt("error.duration", &[("value", &printable(text))]),
-            )
-        })?),
-    };
+    let expires = expires.as_deref().map(|text| duration(m, text));
+    let expires_in_secs = expires.transpose()?;
     let found = api.find(m, team.as_deref(), None).await?;
     let (created, link) = create_invite(api, m, found.id, login.clone(), expires_in_secs).await?;
     let code = text_field(&created, "code");
@@ -690,24 +692,9 @@ async fn invite(
     Ok(())
 }
 
-fn fmt_owned(m: &Messages, key: &str, args: &[(&str, String)]) -> String {
+pub(crate) fn fmt_owned(m: &Messages, key: &str, args: &[(&str, String)]) -> String {
     let borrowed: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
     m.fmt(key, &borrowed)
-}
-
-/// Asks before an action others feel; `--yes` skips it, and a script without it is refused.
-fn confirm(m: &Messages, yes: bool, prompt: &str) -> Outcome {
-    if yes {
-        return Ok(());
-    }
-    if !interactive() {
-        return Err(failure(EXIT_USAGE, m.get("error.confirm_team")));
-    }
-    if confirmed(prompt) {
-        Ok(())
-    } else {
-        Err(failure(EXIT_USAGE, m.get("error.cancelled")))
-    }
 }
 
 #[cfg(test)]

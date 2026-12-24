@@ -15,33 +15,63 @@ use super::hits::{Target, clip, contains, width};
 use super::meant::Spot;
 use super::overlay::{Action, Key, Outcome, Overlay, title};
 use super::theme::Theme;
+use crate::commands::printable;
+use crate::ipc::{OtherTool, Request};
 use crate::messages::Messages;
 
 const WIDTH: u16 = 64;
 
 /// What a terminal starts with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     Shell,
     Tool(Provider),
+    /// One without an adapter: the service knows how (`adapter-10`).
+    Other(OtherTool),
 }
 
 impl What {
-    /// The program the service starts, and its arguments; `None` for the default shell.
-    pub fn command(
-        self,
-        windows: bool,
-        found: &Path,
-        shell: Option<&str>,
-    ) -> (Option<String>, Vec<String>) {
-        match self {
+    /// Asks the service to start it. `found` is the file of a tool with an adapter.
+    pub fn request(self, new: New, found: &Path, shell: Option<&str>) -> Request {
+        let New {
+            alias,
+            cwd,
+            size: (cols, rows),
+        } = new;
+        let (program, args) = match self {
             What::Shell => (None, Vec::new()),
             What::Tool(tool) => {
-                let (program, args) = below_a_shell(tool, windows, found, shell);
+                let (program, args) = below_a_shell(tool, cfg!(windows), found, shell);
                 (Some(program), args)
             }
+            What::Other(tool) => {
+                return Request::StartAgent {
+                    tool: tool.id,
+                    model: None,
+                    task: None,
+                    alias,
+                    cwd,
+                    cols,
+                    rows,
+                };
+            }
+        };
+        Request::StartSession {
+            alias,
+            program,
+            args,
+            cwd,
+            cols,
+            rows,
         }
     }
+}
+
+/// Where and as what a terminal begins.
+pub struct New {
+    pub alias: Option<String>,
+    pub cwd: PathBuf,
+    pub size: (u16, u16),
 }
 
 /// The file `tool` starts from, on a `PATH` like this one.
@@ -120,7 +150,7 @@ impl Launcher {
     fn start(&self, index: usize) -> Outcome {
         let choice = self.choices.get(index).filter(|c| c.offered);
         choice.map_or(Outcome::Stay, |c| {
-            Outcome::Run(Action::Start(c.what, self.place))
+            Outcome::Run(Action::Start(c.what.clone(), self.place))
         })
     }
 
@@ -145,7 +175,13 @@ impl Launcher {
 
     /// Its rows. A low terminal loses the blank ones first, then the words that only explain.
     fn parts(&self, area: Rect) -> (Rect, Vec<(Rect, Part)>) {
-        let mut parts: Vec<Part> = (0..self.choices.len()).map(Part::Choice).collect();
+        let room = usize::from(area.height.saturating_sub(2));
+        // More tools than rows: those around the chosen one, and the places below them.
+        let fit = room.saturating_sub(1).clamp(1, self.choices.len().max(1));
+        let first = (self.selected + 1).saturating_sub(fit);
+        let mut parts: Vec<Part> = (first..self.choices.len().min(first + fit))
+            .map(Part::Choice)
+            .collect();
         parts.extend([
             Part::Blank,
             Part::Places,
@@ -153,7 +189,6 @@ impl Launcher {
             Part::Blank,
             Part::Note,
         ]);
-        let room = usize::from(area.height.saturating_sub(2));
         for less in [Part::Blank, Part::Note, Part::Folder] {
             if parts.len() > room {
                 parts.retain(|p| *p != less);
@@ -386,6 +421,12 @@ impl App {
             offered: true,
         }];
         choices.extend(tools);
+        choices.extend(self.other_tools.iter().map(|tool| Choice {
+            what: What::Other(tool.clone()),
+            name: printable(&tool.name),
+            aside: printable(&tool.program),
+            offered: true,
+        }));
         choices.sort_by_key(|c| !c.offered);
         let chosen = |c: &Choice| c.offered && c.what == wanted;
         let mut places = vec![(Where::Tab, texts.get("tui.launch.tab"))];
@@ -406,11 +447,20 @@ impl App {
         }
     }
 
+    /// The tools that were found on this computer, with their names.
+    pub(super) fn tools_to_start(&self) -> impl Iterator<Item = (What, String)> {
+        let adapted = self.installed.iter().flatten();
+        let adapted = adapted.map(|t| (What::Tool(*t), t.name().to_owned()));
+        let others = self.other_tools.iter();
+        adapted.chain(others.map(|t| (What::Other(t.clone()), printable(&t.name))))
+    }
+
     /// The tools on this computer have been looked for.
-    pub fn tools_found(&mut self, installed: Vec<Provider>) {
+    pub fn tools_found(&mut self, installed: Vec<Provider>, others: Vec<OtherTool>) {
         self.installed = Some(installed);
+        self.other_tools = others;
         if let Some(Overlay::Launcher(open)) = &self.overlay {
-            let chosen = open.chosen().map_or(What::Shell, |c| c.what);
+            let chosen = open.chosen().map_or(What::Shell, |c| c.what.clone());
             // The shell comes first, also in the new window.
             let again = open.choices.first().map(|c| c.aside.clone());
             let new = self.launcher(open.place, chosen, again.unwrap_or_default());
@@ -451,12 +501,16 @@ impl App {
     }
 
     /// What a terminal that starts with `what` in `pane` is called: as its tab, or as the tool.
-    pub fn name_to_start(&self, pane: PaneId, what: What) -> Option<String> {
+    pub fn name_to_start(&self, pane: PaneId, what: &What) -> Option<String> {
         let tool = || {
-            let What::Tool(tool) = what else { return None };
+            let program = match what {
+                What::Shell => return None,
+                What::Tool(tool) => tool.program(),
+                What::Other(tool) => &tool.program,
+            };
             let running = self.terminals();
             let taken = |n: &str| running.iter().any(|t| t.alias == n && !t.ended);
-            let name = Alias::from_text(tool.program())?;
+            let name = Alias::from_text(program)?;
             Some(name.free(taken).to_string())
         };
         self.ended_name(pane)
@@ -468,16 +522,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use weavr_types::{Layout, SessionId};
+    use crate::tui::testing::{rows as screen, sid};
+
+    use weavr_types::Layout;
 
     use super::super::keys::{MouseButton, MouseEvent, MouseKind};
     use super::*;
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     fn area(width: u16, height: u16) -> Rect {
         Rect::new(0, 0, width, height)
@@ -496,19 +546,9 @@ mod tests {
         app
     }
 
-    fn screen(app: &App, (width, height): (u16, u16)) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|f| super::super::view::render(app, f))
-            .unwrap();
-        let buffer = terminal.backend().buffer().clone();
-        let row = |y| (0..width).map(|x| buffer[(x, y)].symbol()).collect();
-        (0..height).map(row).collect()
-    }
-
     fn started(effects: &[Effect]) -> Vec<What> {
         let what = effects.iter().filter_map(|e| match e {
-            Effect::Start { what, .. } => Some(*what),
+            Effect::Start { what, .. } => Some(what.clone()),
             _ => None,
         });
         what.collect()
@@ -558,6 +598,56 @@ mod tests {
         let mut app = app("en");
         let effects = app.on_keys(b"\x02C2", whole);
         assert_eq!(started(&effects), [What::Tool(Provider::Antigravity)]);
+    }
+
+    fn other(name: &str) -> OtherTool {
+        OtherTool {
+            id: name.to_lowercase(),
+            name: name.to_owned(),
+            program: format!("{}-cli", name.to_lowercase()),
+        }
+    }
+
+    /// `adapter-10` AC-6.
+    #[test]
+    fn a_tool_without_an_adapter_is_offered_and_the_service_starts_it() {
+        let whole = area(80, 24);
+        let mut app = app("en");
+        app.tools_found(vec![Provider::OpenCode], vec![other("Planner")]);
+        app.on_keys(b"\x02C", whole);
+        let rows = screen(&app, (80, 24));
+        let at = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap();
+        assert!(at("OpenCode") < at("Planner") && at("Planner") < at("Claude Code"));
+        let effects = app.on_keys(b"3", whole);
+        let what = What::Other(other("Planner"));
+        assert_eq!(started(&effects), std::slice::from_ref(&what));
+        let pane = app.focused_pane().unwrap();
+        let alias = app.name_to_start(pane, &what);
+        assert_eq!(alias.as_deref(), Some("planner-cli"));
+        let new = New {
+            alias,
+            cwd: "/w".into(),
+            size: (80, 24),
+        };
+        let request = what.request(new, Path::new(""), None);
+        assert!(
+            matches!(&request, Request::StartAgent { tool, task: None, .. } if tool == "planner"),
+            "{request:?}"
+        );
+    }
+
+    #[test]
+    fn the_chosen_tool_is_seen_among_more_than_fit() {
+        let mut app = app("en");
+        let many = (0..20).map(|n| other(&format!("Tool{n:02}"))).collect();
+        app.tools_found(Vec::new(), many);
+        app.on_keys(b"\x02C", area(80, 12));
+        for n in 0..20 {
+            app.on_keys(b"\x1b[B", area(80, 12));
+            let shown = screen(&app, (80, 12)).concat();
+            assert!(shown.contains(&format!("›   Tool{n:02}")), "{n}: {shown}");
+            assert!(shown.contains("new tab"), "{shown}");
+        }
     }
 
     #[test]
@@ -653,19 +743,18 @@ mod tests {
 
     #[test]
     fn a_tool_runs_below_a_shell_that_stays_and_its_name_is_plain() {
-        let claude = What::Tool(Provider::ClaudeCode);
+        let claude = Provider::ClaudeCode;
         let there = Path::new("C:/Program Files (x86)/tools/claude.cmd");
-        let (program, args) = claude.command(true, there, None);
-        assert_eq!(program.as_deref(), Some("cmd.exe"));
+        let (program, args) = below_a_shell(claude, true, there, None);
+        assert_eq!(program, "cmd.exe");
         assert_eq!(args[..3], ["/d", "/k", "call"]);
         assert_eq!(Path::new(&args[3]), there);
-        let (program, args) = claude.command(false, there, Some("/bin/zsh"));
-        assert_eq!(program.as_deref(), Some("/bin/zsh"));
+        let (program, args) = below_a_shell(claude, false, there, Some("/bin/zsh"));
+        assert_eq!(program, "/bin/zsh");
         assert_eq!(
             args,
             ["-i", "-c", "claude \"$@\"; exec \"$0\" -i", "/bin/zsh"]
         );
-        assert_eq!(What::Shell.command(true, there, None), (None, Vec::new()));
         // It stands in a shell's command line, so nothing else may ever be in it.
         for tool in Provider::ALL {
             let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
@@ -697,9 +786,9 @@ mod tests {
     fn a_tool_is_called_by_its_program_or_as_its_tab() {
         let mut app = app("en");
         let pane = app.focused_pane().unwrap();
-        let tool = What::Tool(Provider::ClaudeCode);
+        let tool = &What::Tool(Provider::ClaudeCode);
         assert_eq!(app.name_to_start(pane, tool).as_deref(), Some("claude"));
-        assert_eq!(app.name_to_start(pane, What::Shell), None);
+        assert_eq!(app.name_to_start(pane, &What::Shell), None);
         app.add_unattached(sid('b'), "claude".into());
         assert_eq!(app.name_to_start(pane, tool).as_deref(), Some("claude-2"));
         app.layout.tabs[0].title = Some("refunds".into());

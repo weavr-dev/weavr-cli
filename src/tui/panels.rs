@@ -15,8 +15,6 @@ use crate::team::{Overview, ShownTeam};
 
 /// Members listed by name in the team window.
 const MEMBERS_SHOWN: usize = 8;
-/// Gives an AI tool Weavr's own tools (`adapter-1`).
-const MCP_COMMAND: &str = "claude mcp add weavr -- weavr mcp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Login {
@@ -291,7 +289,10 @@ impl App {
             ),
             Page::PairBrowser => ("tui.browsers.pair", self.pair_lines(), self.pair_items()),
             Page::Integrations => {
-                let copy = self.item("tui.integrations.copy", Action::Copy(MCP_COMMAND.into()));
+                let copy = self.item(
+                    "tui.integrations.copy",
+                    Action::Copy(weavr_types::ADD_MCP_TOOLS.into()),
+                );
                 (
                     "tui.page.integrations",
                     self.integration_lines(),
@@ -375,7 +376,7 @@ impl App {
         lines.extend([
             String::new(),
             self.texts.get("tui.integrations.mcp"),
-            MCP_COMMAND.to_owned(),
+            weavr_types::ADD_MCP_TOOLS.to_owned(),
         ]);
         lines
     }

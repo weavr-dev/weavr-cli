@@ -540,12 +540,12 @@ fn draw(frame: &mut Frame<'_>, piece: &Piece, within: Rect, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing::{rows, sid, whole};
     use std::collections::HashSet;
 
     use super::super::overlay::{Action, Page};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use weavr_types::{Layout, SessionId, SplitDir};
+
+    use weavr_types::{Layout, SplitDir};
 
     use super::super::hits::Target;
     use super::super::keymap::COMMANDS;
@@ -553,10 +553,6 @@ mod tests {
     use super::super::overlay::Overlay;
     use super::*;
     use crate::messages::{LANGUAGES, Messages};
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     fn app(language: &str) -> App {
         let mut layout = Layout::new(Some(sid('a')));
@@ -569,20 +565,6 @@ mod tests {
         app.add_session(sid('a'), "api".into(), 40, 20);
         app.set_workspaces(Vec::new());
         app
-    }
-
-    fn whole((width, height): (u16, u16)) -> Rect {
-        Rect::new(0, 0, width, height)
-    }
-
-    fn rows(app: &App, (width, height): (u16, u16)) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|f| super::super::view::render(app, f))
-            .unwrap();
-        let buffer = terminal.backend().buffer().clone();
-        let row = |y| (0..width).map(|x| buffer[(x, y)].symbol()).collect();
-        (0..height).map(row).collect()
     }
 
     /// The app after the prefix and `after` more.

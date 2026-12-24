@@ -99,23 +99,25 @@ fn state_of(file: &Path) -> io::Result<State> {
 
 /// The places that matter for someone with the tools `installed`: those a tool reads, and those
 /// that still hold a copy.
-fn places_in(claude: &Path, home: &Path, installed: &[Provider]) -> io::Result<Vec<Place>> {
+fn places_in(
+    folder_of: impl Fn(Provider) -> PathBuf,
+    installed: &[Provider],
+) -> io::Result<Vec<Place>> {
+    // Tools that share a folder share the copy in it.
+    let mut folders: Vec<(PathBuf, Vec<Provider>)> = Vec::new();
+    for tool in Provider::ALL {
+        let folder = folder_of(tool);
+        match folders.iter_mut().find(|(f, _)| *f == folder) {
+            Some((_, readers)) => readers.push(tool),
+            None => folders.push((folder, vec![tool])),
+        }
+    }
     let mut places = Vec::new();
-    for (folder, readers) in [
-        (claude.to_path_buf(), &[Provider::ClaudeCode][..]),
-        (
-            // The folder these tools share; no copy of its own for each.
-            home.join(".agents"),
-            &[Provider::Codex, Provider::Antigravity, Provider::OpenCode][..],
-        ),
-    ] {
+    for (folder, readers) in folders {
         let file = folder.join("skills").join("weavr").join("SKILL.md");
         let state = state_of(&file)?;
-        let tools: Vec<Provider> = readers
-            .iter()
-            .copied()
-            .filter(|p| installed.contains(p))
-            .collect();
+        let tools = readers.into_iter().filter(|p| installed.contains(p));
+        let tools: Vec<Provider> = tools.collect();
         if !tools.is_empty() || state != State::Missing {
             places.push(Place { file, tools, state });
         }
@@ -130,7 +132,7 @@ pub(crate) fn places() -> io::Result<Vec<Place>> {
         .into_iter()
         .filter(|p| weavr_client::installed(*p))
         .collect();
-    places_in(&weavr_types::claude_dir(&home), &home, &installed)
+    places_in(|tool| tool.skills_in(&home), &installed)
 }
 
 /// Writes the skill for every installed tool. Copies a person changed stay as they are unless
@@ -192,14 +194,9 @@ pub(crate) fn lines(places: &[Place], m: &Messages) -> Vec<String> {
 /// What an open tool needs before it knows the skill (K-4), for the tools that read `places`.
 pub(crate) fn reload_hints(places: &[Place], m: &Messages) -> Vec<String> {
     let tools = || places.iter().flat_map(|p| p.tools.iter().copied());
-    let mut hints = Vec::new();
-    if tools().any(|t| t == Provider::Antigravity) {
-        hints.push(m.get("skill.reload.antigravity"));
-    }
-    if tools().any(|t| t == Provider::OpenCode) {
-        hints.push(m.get("skill.reload.opencode"));
-    }
-    if tools().any(|t| matches!(t, Provider::ClaudeCode | Provider::Codex)) {
+    let own = |tool: Provider| m.find(&format!("skill.reload.{}", tool.id()));
+    let mut hints: Vec<String> = tools().filter_map(own).map(str::to_owned).collect();
+    if tools().any(|t| own(t).is_none()) {
         hints.push(m.get("skill.reload.others"));
     }
     hints
@@ -342,11 +339,8 @@ mod tests {
     fn an_older_copy_is_brought_up_to_date() {
         let dir = tempfile::tempdir().unwrap();
         let at = || {
-            places_in(
-                &dir.path().join(".claude"),
-                dir.path(),
-                &[Provider::ClaudeCode],
-            )
+            let folder = |_| dir.path().join(".claude");
+            places_in(folder, &[Provider::ClaudeCode])
         };
         install(&at().unwrap(), false).unwrap();
         let file = at().unwrap()[0].file.clone();
@@ -362,7 +356,7 @@ mod tests {
     #[test]
     fn a_copy_nobody_reads_can_still_be_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let at = |tools: &[Provider]| places_in(&dir.path().join("c"), dir.path(), tools).unwrap();
+        let at = |tools: &[Provider]| places_in(|_| dir.path().join("c"), tools).unwrap();
         install(&at(&[Provider::Codex]), false).unwrap();
         let left = at(&[]);
         assert_eq!((left.len(), left[0].tools.len()), (1, 0));

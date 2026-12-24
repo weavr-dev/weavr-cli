@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::commands::{EXIT_USAGE, Outcome, failure, interactive, resolve_target, unexpected};
-use crate::ipc::{AttachEvent, AttachReader, AttachWriter, Connection};
+use crate::commands::{
+    EXIT_REFUSED, EXIT_USAGE, Outcome, failure, interactive, resolve_target, unexpected,
+};
+use crate::ipc::{AttachError, AttachEvent, AttachReader, AttachWriter, Connection, Response};
 use crate::messages::Messages;
 use prefix::{PrefixAction, PrefixFilter};
 use weavr_types::SessionState;
@@ -35,7 +37,12 @@ pub(crate) async fn run(mut conn: Connection, m: &Messages, target: &str) -> Out
         Ok(session) => conn
             .attach(&session.id, cols, rows)
             .await
-            .map_err(|e| unexpected(m, e))?,
+            .map_err(|e| match e {
+                AttachError::Refused(Response::Error { code }) if code == "answering_question" => {
+                    failure(EXIT_REFUSED, m.get("error.answering_only"))
+                }
+                e => unexpected(m, e),
+            })?,
         // No running session; one that ended is known only when attaching.
         Err(missing) => match conn.attach(target, cols, rows).await {
             Ok(attached) => attached,

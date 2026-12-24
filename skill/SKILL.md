@@ -1,13 +1,13 @@
 ---
 name: weavr
-description: Use when a task depends on code, a service, a value or a decision that belongs to another agent, session, repository or teammate and is not in this project; when the user says to ask another agent or a teammate; or when weavr is mentioned. For terminals run by Weavr, where the WEAVR_IN_SESSION environment variable is set.
+description: Use when a task depends on code, a service, a value or a decision that belongs to another agent, session, repository or teammate and is not in this project; when the user says to ask another agent or a teammate; when work should go on in another terminal, tab, AI tool or model beside this one; or when weavr is mentioned. For terminals run by Weavr, where the WEAVR_IN_SESSION environment variable is set.
 ---
 
 # Weavr
 
 Weavr runs terminal sessions side by side, often with an AI agent in each, and connects them to
 teammates' sessions. With the `weavr` command you can find the agent that is responsible for
-something and ask it, instead of guessing or stopping.
+something and ask it, instead of guessing or stopping, and start more agents beside you.
 
 If `weavr` is not found or `WEAVR_IN_SESSION` is not set, there may be nobody to ask: say so and
 go on without it.
@@ -53,12 +53,44 @@ When the wait for a teammate ends, the question stays open and the output names 
 again later with `weavr conversation show <id> --json`; do not ask again. If the user needs the
 answer to go on, tell them who has it and the id.
 
+## Start another agent
+
+Do this when the user wants an agent in a terminal of its own, or work done by another tool or
+model. It appears as a new tab where they can watch it and answer it.
+
+```sh
+weavr agents start opencode "Review stock.py for bugs. Change no file. End with a list: line, bug, an input that shows it." --model opencode/big-pickle --name stock-review --json
+weavr agents wait stock-review --json --timeout 280
+weavr ask stock-review "Give me your whole list of findings." --json
+```
+
+1. **Start it** with one complete task: it sees neither your conversation nor your plans. The tool
+   is `claude-code`, `codex`, `opencode`, `antigravity`, `qwen`, `gemini` or `copilot`; the user
+   may have added others, which a wrong name lists. Only the first four can be asked afterwards:
+   tell any other to write its result to a file. Always start it this way and not with
+   `weavr session start`: each tool takes its model and its task differently. `--cwd` is its
+   folder. The output has its `id`: use that below when another terminal has the same name.
+   Without `--model` the tool chooses; which ones it has it says itself (`opencode models`,
+   `agy models`). Two agents that change the same files get in each other's way: give each its own.
+2. **Wait for it** instead of sleeping. Go on with your own work first if you have any. `state` is:
+   - `idle`: it is done.
+   - `blocked`: it asks something in its terminal. Tell the user which terminal; only they answer.
+   - `busy`: the time was over (exit code 5). Wait again.
+   - `gone`: it ended (exit code 4). Tell the user; start it once more at most.
+3. **Get the result.** Ask it as above, or read the files it changed, and check what it says
+   before you build on it.
+
+For another model start another agent; you cannot change the model of one that runs, nor your own.
+Tell the user the names of the terminals you started. They stay open: end one with
+`weavr session terminate <name> --yes` only if you started it and the user no longer needs it.
+A terminal in a folder the user shares with teammates is shared like the others there.
+
 ## When it says no
 
 | Exit code | Meaning | What to do |
 | --- | --- | --- |
 | 2 | The name fits several sessions, or the command is wrong | Use a `session_id`, or read `weavr ask --help` |
-| 3 | Refused: no permission, declined, the limit is reached, or you are answering a question yourself | Do not retry or look for a way around it; tell the user |
+| 3 | Refused: no permission, declined, the limit is reached, too many agents were started, or you are answering a question yourself | Do not retry or look for a way around it; tell the user |
 | 4 | No such session, no agent in it, or offline | List again, or tell the user |
 | 5 | No answer in time | For a teammate, see above |
 
@@ -69,4 +101,5 @@ answer to go on, tell them who has it and the id.
   tell the user what is needed instead.
 - A question to `@login/...` leaves this computer. Leave out keys, passwords, personal data and
   the contents of files such as `.env`; name the setting, not its value.
-- While you answer a question that came through Weavr, answer with what you know and ask nobody.
+- While you answer a question that came through Weavr, answer with what you know, and ask or
+  start nobody.

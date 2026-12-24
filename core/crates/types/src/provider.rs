@@ -1,6 +1,11 @@
 //! The AI tools Weavr knows (OQ-03: all known ones).
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
+
+/// Gives an AI tool Weavr's own tools (`adapter-1`), as the interface shows it for an example.
+pub const ADD_MCP_TOOLS: &str = "claude mcp add weavr -- weavr mcp";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -13,6 +18,21 @@ pub enum Provider {
     Codex,
 }
 
+struct Facts {
+    id: &'static str,
+    name: &'static str,
+    program: &'static str,
+    skills: Skills,
+}
+
+/// Where a tool looks for skills.
+enum Skills {
+    /// In a folder of its own.
+    Own(fn(&Path) -> PathBuf),
+    /// In the folder that several tools read.
+    Shared,
+}
+
 impl Provider {
     pub const ALL: [Provider; 4] = [
         Provider::ClaudeCode,
@@ -21,33 +41,57 @@ impl Provider {
         Provider::Codex,
     ];
 
+    /// All there is to say about a tool in one place. What its adapter does is in
+    /// `weavr-adapter`, one file for each tool.
+    const fn facts(self) -> Facts {
+        match self {
+            Provider::ClaudeCode => Facts {
+                id: "claude-code",
+                name: "Claude Code",
+                program: "claude",
+                skills: Skills::Own(crate::claude_dir),
+            },
+            Provider::Antigravity => Facts {
+                id: "antigravity",
+                name: "Antigravity",
+                program: "agy",
+                skills: Skills::Shared,
+            },
+            Provider::OpenCode => Facts {
+                id: "opencode",
+                name: "OpenCode",
+                program: "opencode",
+                skills: Skills::Shared,
+            },
+            Provider::Codex => Facts {
+                id: "codex",
+                name: "Codex",
+                program: "codex",
+                skills: Skills::Shared,
+            },
+        }
+    }
+
     /// Stable name in output and in `--json` (a contract).
     pub fn id(self) -> &'static str {
-        match self {
-            Provider::ClaudeCode => "claude-code",
-            Provider::Antigravity => "antigravity",
-            Provider::OpenCode => "opencode",
-            Provider::Codex => "codex",
-        }
+        self.facts().id
     }
 
     /// The product's own name, for people.
     pub fn name(self) -> &'static str {
-        match self {
-            Provider::ClaudeCode => "Claude Code",
-            Provider::Antigravity => "Antigravity",
-            Provider::OpenCode => "OpenCode",
-            Provider::Codex => "Codex",
-        }
+        self.facts().name
     }
 
     /// The program the provider runs as.
     pub fn program(self) -> &'static str {
-        match self {
-            Provider::ClaudeCode => "claude",
-            Provider::Antigravity => "agy",
-            Provider::OpenCode => "opencode",
-            Provider::Codex => "codex",
+        self.facts().program
+    }
+
+    /// The folder of a person whose `skills` it reads.
+    pub fn skills_in(self, home: &Path) -> PathBuf {
+        match self.facts().skills {
+            Skills::Own(folder) => folder(home),
+            Skills::Shared => home.join(".agents"),
         }
     }
 

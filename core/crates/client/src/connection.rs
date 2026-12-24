@@ -35,6 +35,9 @@ pub enum ConnectError {
     /// `weavr-core` is neither next to the running program nor where `WEAVR_CORE` says.
     #[error("the program of the local service was not found")]
     ServiceMissing,
+    /// The session that asked is answering a question, and may not end others.
+    #[error("this session is answering a question")]
+    Answering,
     #[error("the local service refused the connection")]
     Rejected,
     #[error("local service connection failed: {0}")]
@@ -110,6 +113,9 @@ pub async fn shutdown(paths: &StatePaths) -> Result<(), ConnectError> {
     // The service may close the connection right after replying.
     match read_control::<_, Response>(&mut stream).await {
         Ok(Response::Stopped) | Err(_) => Ok(()),
+        Ok(Response::Error { code }) if code == "answering_question" => {
+            Err(ConnectError::Answering)
+        }
         Ok(other) => Err(ConnectError::Io(io::Error::other(format!(
             "unexpected {other:?}"
         )))),

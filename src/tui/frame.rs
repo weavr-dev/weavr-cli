@@ -242,20 +242,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use weavr_types::{Layout, PaneId, SessionId, SplitDir};
+    use crate::tui::testing::{rows, sid};
+
+    use weavr_types::{Layout, PaneId, SplitDir};
 
     use super::super::app::Effect;
     use super::super::overlay::Page;
-    use super::super::view;
+
     use super::super::watching::questions_in;
     use super::*;
     use crate::messages::Messages;
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     /// One terminal in a workspace whose path has 90 characters, `last` being its folder.
     fn app(language: &str, last: &str) -> App {
@@ -265,14 +261,6 @@ mod tests {
         app.speak(Messages::for_language(language));
         app.add_session(sid('a'), "api".into(), 70, 20);
         app
-    }
-
-    fn rows(app: &App, (cols, rows): (u16, u16)) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
-        terminal.draw(|f| view::render(app, f)).unwrap();
-        let cells = terminal.backend().buffer().content().to_vec();
-        let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect();
-        cells.chunks(usize::from(cols)).map(row).collect()
     }
 
     fn whole(cols: u16) -> Rect {

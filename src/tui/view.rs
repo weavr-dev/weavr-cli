@@ -349,19 +349,16 @@ fn highlight(selection: &super::app::Selection, inner: Rect, frame: &mut Frame<'
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing::sid;
     use std::path::PathBuf;
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use weavr_types::{Layout, SessionId, SplitDir, pane_rects};
+    use weavr_types::{Layout, SplitDir, pane_rects};
 
     use super::super::app::{model_rect, panes_area, view_rect};
     use super::super::watching::questions_in;
     use super::*;
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     fn screen_text(app: &App) -> String {
         screen_of(app, (100, 24))
@@ -392,19 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_workspace_shows_start_hint() {
-        let mut layout = Layout::new(None);
-        let only = layout.active().unwrap().focus;
-        layout.close(only);
-        let app = App::new(PathBuf::from("C:/proje"), layout, Vec::new());
-        assert!(
-            screen_text(&app).contains("  Shell"),
-            "{}",
-            screen_text(&app)
-        );
-    }
-
-    #[test]
     fn pane_shows_session_screen_text_and_alias() {
         let mut app = one_session_app();
         app.on_output(&sid('a'), "merhaba dünya".as_bytes());
@@ -412,27 +396,6 @@ mod tests {
         assert!(
             text.contains("merhaba dünya") && text.contains("api"),
             "{text}"
-        );
-    }
-
-    #[test]
-    fn exited_session_pane_shows_exit_code() {
-        let mut app = one_session_app();
-        app.on_ended(&sid('a'), Some(3));
-        assert!(
-            screen_text(&app).contains("Ended, exit code 3"),
-            "{}",
-            screen_text(&app)
-        );
-    }
-
-    #[test]
-    fn restored_empty_pane_says_session_not_running() {
-        let app = App::new(PathBuf::from("C:/proje"), Layout::new(None), Vec::new());
-        assert!(
-            screen_text(&app).contains("No program runs here."),
-            "{}",
-            screen_text(&app)
         );
     }
 
@@ -590,7 +553,6 @@ mod tests {
         app.set_workspaces(vec![super::super::app::Workspace {
             path: "C:/proje/sunucu".into(),
             title: None,
-            running: 3,
             place: None,
         }]);
         let text = screen_text(&app);

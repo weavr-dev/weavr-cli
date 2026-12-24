@@ -12,7 +12,7 @@ use super::field::{Field, in_sight};
 use super::hits::{clip, contains, width};
 use super::keymap::{COMMANDS, Needs};
 use super::keys::TuiCommand;
-use super::launch::{What, Where};
+use super::launch::Where;
 use super::meant::Spot;
 use super::overlay::{Action, Key, Outcome, Overlay, Page, draw_row, title};
 use super::theme::{self, AUTO, Theme};
@@ -509,11 +509,9 @@ impl App {
                 ..entry(Section::Do, item.label, item.action)
             });
         }
-        for tool in self.installed.iter().flatten() {
-            let text = self
-                .texts
-                .fmt("tui.commands.start", &[("tool", tool.name())]);
-            let action = Action::Start(What::Tool(*tool), Where::Tab);
+        for (what, name) in self.tools_to_start() {
+            let text = self.texts.fmt("tui.commands.start", &[("tool", &name)]);
+            let action = Action::Start(what, Where::Tab);
             all.push(Entry {
                 only_found: true,
                 ..entry(Section::Do, text, action)
@@ -689,10 +687,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing::sid;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use weavr_types::Stage;
-    use weavr_types::{Layout, SessionId, workspace_key};
+    use weavr_types::{Layout, workspace_key};
 
     use super::super::app::{Effect, Workspace};
     use super::super::view;
@@ -705,10 +704,6 @@ mod tests {
         width: 80,
         height: 24,
     };
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     fn sample(session: char, folder: &str, alias: &str, stage: Stage) -> Sample {
         Sample {
@@ -739,7 +734,6 @@ mod tests {
         let workspace = |path: &str| Workspace {
             path: path.into(),
             title: None,
-            running: 2,
             place: None,
         };
         app.set_workspaces(vec![
@@ -857,6 +851,9 @@ mod tests {
             ("close", "Close the pane (its terminal keeps running)"),
             ("kill", "End the program in this terminal…"),
             ("terminate", "End the program in this terminal…"),
+            ("stop", "End the program in this terminal…"),
+            ("clipboard", "Paste"),
+            ("turkish", "Language: Türkçe"),
             ("resize", "Move the border to the left"),
             ("restart", "New terminal…"),
             ("window", "New terminal…"),
@@ -892,6 +889,12 @@ mod tests {
             ("kapat", "Paneli kapat (terminali çalışmaya devam eder)"),
             ("durdur", "Bu terminaldeki programı bitir…"),
             ("sonlandır", "Bu terminaldeki programı bitir…"),
+            ("bitir", "Bu terminaldeki programı bitir…"),
+            ("çıkış", "Weavr'dan çık (her şey çalışmaya devam eder)"),
+            ("quit", "Weavr'dan çık (her şey çalışmaya devam eder)"),
+            ("bul", "Bu terminalde bul…"),
+            ("yapistir", "Yapıştır"),
+            ("ingilizce", "Dil: English"),
             ("boyut", "Kenarı sola taşı"),
             ("pencere", "Yeni terminal…"),
             ("aç", "Yeni terminal…"),
@@ -956,7 +959,7 @@ mod tests {
     #[test]
     fn a_tool_on_this_computer_is_started_by_its_name() {
         let mut app = app("en");
-        let tool = What::Tool(weavr_types::Provider::Antigravity);
+        let tool = super::super::launch::What::Tool(weavr_types::Provider::Antigravity);
         app.installed = Some(vec![weavr_types::Provider::Antigravity]);
         app.on_keys(b"\x02 new terminal: anti", AREA);
         let effects = app.on_keys(b"\r", AREA);
@@ -996,56 +999,13 @@ mod tests {
         assert_eq!(found(&app).len(), 1);
     }
 
-    /// What people typed when they saw it for the first time.
     #[test]
-    fn the_words_people_use_lead_to_what_they_mean() {
-        let action = |language: &str, typed: &str| {
-            let mut app = app(language);
-            app.on_keys(b"\x02 ", AREA);
-            app.on_keys(typed.as_bytes(), AREA);
-            let palette = palette(&app);
-            let first = palette.found.first();
-            first.map(|i| palette.entries[*i].action.clone())
-        };
-        let leave = Action::Do(TuiCommand::Detach);
-        let end = Action::Do(TuiCommand::TerminatePane);
-        let folder = Action::Do(TuiCommand::NewWorkspace);
-        let find = Action::Do(TuiCommand::Find);
-        let paste = Action::Paste(sid('a'));
-        for (language, typed, wanted) in [
-            ("en", "quit", &leave),
-            ("en", "exit", &leave),
-            ("en", "kill", &end),
-            ("en", "stop", &end),
-            ("en", "paste", &paste),
-            ("en", "clipboard", &paste),
-            ("en", "copy", &Action::MouseHelp),
-            ("en", "folder", &folder),
-            ("en", "project", &folder),
-            ("en", "search", &find),
-            ("en", "dark", &Action::SetTheme("weavr")),
-            ("en", "turkish", &Action::SetLanguage("tr")),
-            ("tr", "çıkış", &leave),
-            ("tr", "quit", &leave),
-            ("tr", "bitir", &end),
-            ("tr", "durdur", &end),
-            ("tr", "yapıştır", &paste),
-            ("tr", "yapistir", &paste),
-            ("tr", "kopyala", &Action::MouseHelp),
-            ("tr", "klasör", &folder),
-            ("tr", "bul", &find),
-            ("tr", "koyu", &Action::SetTheme("weavr")),
-            ("tr", "ingilizce", &Action::SetLanguage("en")),
-        ] {
-            assert_eq!(
-                action(language, typed).as_ref(),
-                Some(wanted),
-                "{language}: {typed}"
-            );
-        }
+    fn what_does_not_exist_offers_nothing_and_hidden_words_stay_hidden() {
         // There is no such thing here, and nothing else is offered for it.
         for typed in ["zebra", "xterm"] {
-            assert_eq!(action("en", typed), None, "{typed}");
+            let mut app = app("en");
+            app.on_keys(format!("\x02 {typed}").as_bytes(), AREA);
+            assert!(found(&app).is_empty(), "{typed}");
         }
         // Words nobody sees are not on the screen.
         let mut app = app("en");

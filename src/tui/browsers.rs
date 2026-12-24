@@ -439,11 +439,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use weavr_types::{Layout, SessionId, SplitDir};
+    use crate::tui::testing;
+    use crate::tui::testing::sid;
 
-    use super::super::view::render;
+    use weavr_types::{Layout, SplitDir};
+
     use super::*;
     use crate::ipc::RemoteBrowser;
     use crate::messages::Messages;
@@ -457,16 +457,8 @@ mod tests {
     const CUT: &[Effect] = &[Effect::CutBrowsers];
     const CODE: &str = "7K3M-Q2XV-9TBD-H4NE";
 
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
-
     fn rows(app: &App, area: Rect) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
-        terminal.draw(|f| render(app, f)).unwrap();
-        let buf = terminal.backend().buffer();
-        let row = |y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
-        (0..area.height).map(row).collect()
+        testing::rows(app, (area.width, area.height))
     }
 
     fn screen(app: &App) -> String {
@@ -680,15 +672,6 @@ mod tests {
         row.map(|r| r.value.clone()).unwrap_or_default()
     }
 
-    /// The panes keep their size, and the settings say how it stands.
-    #[test]
-    fn a_connected_browser_takes_no_row() {
-        let mut app = with_browser();
-        assert!(app.fit_sessions(AREA).is_empty());
-        click(&mut app, "Ayarlar");
-        assert_eq!(remote_row(&app), "açık");
-    }
-
     /// The person never read a manual and uses the mouse (AC-4).
     #[test]
     fn ac_4_the_settings_turn_it_on_pair_and_forget_by_mouse() {
@@ -706,6 +689,10 @@ mod tests {
         let _ = app.browsers_told(Some(status(&[])));
         app.refresh_page();
         assert!(said(&app).contains("Sıradaki adım: tarayıcı eşleştir"));
+        assert!(
+            app.fit_sessions(AREA).is_empty(),
+            "the panes keep their size"
+        );
 
         // What the browser may do comes before the code.
         assert!(click(&mut app, "Tarayıcı eşleştir").is_empty());

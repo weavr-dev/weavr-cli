@@ -6,7 +6,7 @@ use std::path::Path;
 use ratatui::layout::Rect;
 use weavr_types::{PaneId, workspace_key};
 
-use super::app::{App, Drag, Effect, leaf_session};
+use super::app::{App, Drag, Effect};
 use super::hits::Target;
 use super::overlay::{Action, Item};
 
@@ -23,7 +23,7 @@ impl App {
 
     /// The tab `pane` is in: a tab that is held keeps its panes, not its place.
     fn tab_with(&self, pane: PaneId) -> Option<usize> {
-        let holds = |tab: &weavr_types::Tab| leaf_session(&tab.root, pane).is_some();
+        let holds = |tab: &weavr_types::Tab| tab.root.leaf(pane).is_some();
         self.layout.tabs.iter().position(holds)
     }
 
@@ -129,9 +129,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing::sid;
     use std::path::PathBuf;
 
-    use weavr_types::{Layout, SessionId, SplitDir};
+    use weavr_types::{Layout, SplitDir};
 
     use super::super::app::Workspace;
     use super::super::keys::{MouseButton, MouseEvent, MouseKind};
@@ -140,15 +141,10 @@ mod tests {
 
     const AREA: Rect = Rect::new(0, 0, 120, 30);
 
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
-
     fn workspace(name: &str, place: Option<u32>) -> Workspace {
         Workspace {
             path: PathBuf::from(format!("C:/code/{name}")),
             title: None,
-            running: 0,
             place,
         }
     }

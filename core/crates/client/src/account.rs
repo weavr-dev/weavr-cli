@@ -30,3 +30,19 @@ pub fn load_account(paths: &StatePaths) -> Option<Account> {
     let text = std::fs::read(account_file(paths)).ok()?;
     serde_json::from_slice(&text).ok()
 }
+
+/// Whether what is sent to `url` cannot be read on the way: `https://`, or `http://` on this
+/// computer.
+pub fn is_safe_address(url: &str) -> bool {
+    let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        .iter()
+        .any(|prefix| {
+            url.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with('/')
+                    // Before an `@` it is a name, and the address is what follows.
+                    || (rest.starts_with(':') && !rest.contains('@'))
+            })
+        });
+    !url.chars().any(char::is_control) && (url.starts_with("https://") || local)
+}

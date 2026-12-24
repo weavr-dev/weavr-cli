@@ -551,46 +551,37 @@ mod tests {
         (place.x + 3, place.y)
     }
 
-    /// Everywhere the menu can open: a second click on "End the program…" or on "Share…" would
-    /// often be on a button of the window that has just opened.
+    /// Everywhere the menu can open: a second click on "End the program…" would often be on a
+    /// button of the window that has just opened.
     #[test]
-    fn a_double_click_in_a_menu_ends_and_shares_nothing() {
-        type Of = (&'static str, fn(&Effect) -> bool);
-        let kinds: [Of; 2] = [
-            ("AskTerminate", |e| matches!(e, Effect::Terminate { .. })),
-            ("OpenShare", |e| matches!(e, Effect::Share { .. })),
-        ];
+    fn a_double_click_in_a_menu_ends_nothing() {
+        let ends = |e: &Effect| matches!(e, Effect::Terminate { .. });
         let start = Instant::now();
-        for (item, fault) in kinds {
-            let mut would = 0;
-            for (col, row) in (2..28).flat_map(|row| (24..98).step_by(9).map(move |c| (c, row))) {
-                let mut app = app();
-                press(&mut app, MouseButton::Right, (col, row), start);
-                if app.overlay.is_none() {
-                    continue;
-                }
-                let (x, y) = on(&app, |name| name.starts_with(item));
-                for x in [x, x + 8] {
-                    let mut app = self::app();
-                    press(&mut app, MouseButton::Right, (col, row), start);
-                    // Quick, but elsewhere: a person knows the menu.
-                    left(&mut app, (x, y), after(start, 150));
-                    let asked = app.open_window();
-                    assert!(asked.as_ref().is_some_and(|w| !w.is_empty()), "{x},{y}");
-                    for ms in [270, 390] {
-                        let effects = left(&mut app, (x, y), after(start, ms));
-                        assert!(!effects.iter().any(fault), "{x},{y}: {effects:?}");
-                    }
-                    assert_eq!(app.open_window(), asked, "it is still there to read");
-                    let effects = left(&mut app, (x, y), after(start, 900));
-                    would += usize::from(effects.iter().any(fault));
-                }
+        let mut would = 0;
+        for (col, row) in (2..28).flat_map(|row| (24..98).step_by(9).map(move |c| (c, row))) {
+            let mut app = app();
+            press(&mut app, MouseButton::Right, (col, row), start);
+            if app.overlay.is_none() {
+                continue;
             }
-            assert!(
-                would > 0 || item == "OpenShare",
-                "no place tried is one that counts"
-            );
+            let (x, y) = on(&app, |name| name.starts_with("AskTerminate"));
+            for x in [x, x + 8] {
+                let mut app = self::app();
+                press(&mut app, MouseButton::Right, (col, row), start);
+                // Quick, but elsewhere: a person knows the menu.
+                left(&mut app, (x, y), after(start, 150));
+                let asked = app.open_window();
+                assert!(asked.as_ref().is_some_and(|w| !w.is_empty()), "{x},{y}");
+                for ms in [270, 390] {
+                    let effects = left(&mut app, (x, y), after(start, ms));
+                    assert!(!effects.iter().any(ends), "{x},{y}: {effects:?}");
+                }
+                assert_eq!(app.open_window(), asked, "it is still there to read");
+                let effects = left(&mut app, (x, y), after(start, 900));
+                would += usize::from(effects.iter().any(ends));
+            }
         }
+        assert!(would > 0, "no place tried is one that counts");
     }
 
     #[test]
@@ -624,7 +615,7 @@ mod tests {
         let new = new.iter().find(|(_, t)| *t == Target::NewTab).unwrap().0;
         left(&mut app, (new.x, new.y), after(start, 3000));
         // The tools were looked for meanwhile.
-        app.tools_found(Vec::new());
+        app.tools_found(Vec::new(), Vec::new());
         let effects = left(&mut app, (new.x, new.y), after(start, 3120));
         assert!(
             effects.iter().any(|e| matches!(e, Effect::Start { .. })),

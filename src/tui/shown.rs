@@ -203,22 +203,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use weavr_types::{Layout, SessionId, SplitDir, Stage, workspace_key};
+    use crate::tui::testing;
+    use crate::tui::testing::{press, sid};
+
+    use weavr_types::{Layout, SplitDir, Stage, workspace_key};
 
     use super::super::hits::Target;
-    use super::super::keys::{MouseButton, MouseEvent, MouseKind};
-    use super::super::view;
+
     use super::super::watch::Sample;
     use super::*;
     use crate::messages::Messages;
 
     const AREA: Rect = Rect::new(0, 0, 80, 24);
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     /// `api`, `web` and `db` side by side, `web` with the keyboard.
     fn app() -> App {
@@ -238,20 +234,7 @@ mod tests {
     }
 
     fn rows(app: &App, area: Rect) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
-        terminal.draw(|f| view::render(app, f)).unwrap();
-        let cells = terminal.backend().buffer().content().to_vec();
-        let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect();
-        cells.chunks(usize::from(area.width)).map(row).collect()
-    }
-
-    fn press(col: u16, row: u16) -> MouseEvent {
-        MouseEvent {
-            kind: MouseKind::Press(MouseButton::Left),
-            col,
-            row,
-            mods: 0,
-        }
+        testing::rows(app, (area.width, area.height))
     }
 
     #[test]

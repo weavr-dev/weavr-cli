@@ -114,8 +114,7 @@ impl Pending {
                 }
                 Response::LoggedIn { account } => return Ok(*account),
                 Response::LoginRefused { reason } => {
-                    let text = m.fmt("error.login_failed", &[("reason", &reason)]);
-                    return Err(failure(EXIT_REFUSED, text));
+                    return Err(failure(EXIT_REFUSED, not_completed(m, &reason)));
                 }
                 other @ (Response::Error { .. } | Response::RelayRefused { .. }) => {
                     let server = &self.server;
@@ -123,6 +122,30 @@ impl Pending {
                 }
                 other => return Err(unexpected(m, format!("{other:?}"))),
             }
+        }
+    }
+}
+
+/// Why the relay did not let this computer in. Trying again does not help against a limit.
+fn not_completed(m: &Messages, reason: &str) -> String {
+    match reason {
+        "too_many_devices" => m.get("error.too_many_devices"),
+        _ => m.fmt("error.login_failed", &[("reason", reason)]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_with_too_many_computers_is_told_what_helps() {
+        for lang in ["en", "tr"] {
+            let m = Messages::for_language(lang);
+            let text = not_completed(&m, "too_many_devices");
+            assert!(text.contains("weavr devices remove"), "{text}");
+            assert!(!text.contains("weavr login"), "{text}");
+            assert!(not_completed(&m, "expired").contains("(expired)"));
         }
     }
 }

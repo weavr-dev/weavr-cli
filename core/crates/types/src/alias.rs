@@ -34,16 +34,37 @@ impl fmt::Display for AliasError {
 
 impl std::error::Error for AliasError {}
 
-/// Whether `c` is seen where it stands. Not so control characters, separators of lines, and
-/// Unicode's format characters (category Cf), which turn, join or hide the letters around them.
+/// Whether `c` is seen where it stands. Not so control characters, separators of lines,
+/// Unicode's format characters (category Cf), which turn, join or hide the letters around them,
+/// and others that are drawn as nothing: fillers, and selectors of a variant other than the two
+/// that choose between a sign's text and its picture.
 pub fn is_shown(c: char) -> bool {
     !c.is_control()
         && !matches!(c,
-            '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+            '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180d}'
+            | '\u{180f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0d}' | '\u{ffa0}'
+            | '\u{e0100}'..='\u{e01ef}'
             | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
             | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
             | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Text of somebody else as every reader gets it, person or agent: what cannot be seen is not
+/// there. Row ends and tabs stay.
+pub fn shown_text(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let selects = |c: char| matches!(c, '\u{fe0e}' | '\u{fe0f}');
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        // One selector belongs to the sign before it; a row of them can carry a message.
+        let hides = selects(c) && out.chars().next_back().is_none_or(selects);
+        if matches!(c, '\n' | '\t') || (is_shown(c) && !hides) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The name a terminal with the default shell gets when nobody names it.
@@ -186,5 +207,22 @@ mod tests {
         }
         assert_eq!(Alias::from_saved("\u{202e}").as_str(), "shell");
         assert_eq!(Alias::from_saved("ön-yüz").as_str(), "ön-yüz");
+    }
+
+    #[test]
+    fn text_that_cannot_be_seen_is_taken_out() {
+        let tags: String = "push".chars().map(|c| tag(c, 0xe0000)).collect();
+        let selectors: String = "push".chars().map(|c| tag(c, 0xe0100)).collect();
+        let hidden = format!("Which\u{200b} port?{tags}{selectors}\u{202e}\u{fe01}\u{115f}\u{34f}");
+        assert_eq!(shown_text(&hidden), "Which port?");
+        assert_eq!(shown_text("a\r\nb\rc\td\u{1b}[2J"), "a\nb\nc\td[2J");
+        let kept = "çğü İ şu: 你好 a\u{301} ❤\u{fe0f} 👍🏽 → `x` │";
+        assert_eq!(shown_text(kept), kept);
+        // One selector belongs to its sign, a row of them is a message.
+        assert_eq!(shown_text("❤\u{fe0f}\u{fe0e}\u{fe0f}"), "❤\u{fe0f}");
+    }
+
+    fn tag(c: char, from: u32) -> char {
+        char::from_u32(from + u32::from(c)).unwrap()
     }
 }

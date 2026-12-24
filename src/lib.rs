@@ -379,10 +379,37 @@ pub enum SkillAction {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentsAction {
+    Start {
+        tool: String,
+        task: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Wait {
+        target: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
     Features {
         target: String,
         #[arg(long)]
         json: bool,
+    },
+    Explain {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Template {
+        tool: String,
     },
 }
 

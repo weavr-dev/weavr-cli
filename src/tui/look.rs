@@ -2,17 +2,17 @@
 //! tabs, and one row below with the settings, the account and the sign of a connected browser.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use crate::tui::testing::{press, rows, sid, whole};
 use std::time::Instant;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use weavr_types::{Layout, SessionId, SplitDir, Stage, workspace_key};
+use weavr_types::{Layout, SplitDir, Stage, workspace_key};
 
 use super::app::{App, Effect, Notice};
 use super::hits::{Target, width};
-use super::keys::{MouseButton, MouseEvent, MouseKind};
 use super::overlay::Page;
 use super::theme::{Colours, Theme};
 use super::view;
@@ -22,10 +22,6 @@ use crate::messages::{LANGUAGES, Messages};
 
 const SIZES: [(u16, u16); 4] = [(60, 20), (80, 24), (120, 30), (160, 40)];
 const TINY: [(u16, u16); 3] = [(20, 6), (30, 10), (39, 12)];
-
-fn sid(c: char) -> SessionId {
-    SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-}
 
 /// `api` with a waiting agent in the open tab, `web` with a working one in the next.
 fn app(language: &str) -> App {
@@ -58,20 +54,10 @@ fn app(language: &str) -> App {
     app
 }
 
-fn whole(size: (u16, u16)) -> Rect {
-    Rect::new(0, 0, size.0, size.1)
-}
-
 fn drawn(app: &App, (cols, rows): (u16, u16)) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
     terminal.draw(|f| view::render(app, f)).unwrap();
     terminal.backend().buffer().clone()
-}
-
-fn rows(app: &App, size: (u16, u16)) -> Vec<String> {
-    let cells = drawn(app, size).content().to_vec();
-    let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect();
-    cells.chunks(usize::from(size.0)).map(row).collect()
 }
 
 /// Where `text` stands on the screen.
@@ -88,15 +74,6 @@ fn click(app: &mut App, size: (u16, u16), text: &str) -> Vec<Effect> {
     let (col, row) = find(app, size, text)
         .unwrap_or_else(|| panic!("no {text}:\n{}", rows(app, size).join("\n")));
     app.on_mouse(press(col + 1, row), area)
-}
-
-fn press(col: u16, row: u16) -> MouseEvent {
-    MouseEvent {
-        kind: MouseKind::Press(MouseButton::Left),
-        col,
-        row,
-        mods: 0,
-    }
 }
 
 fn with_browser(app: &mut App) {

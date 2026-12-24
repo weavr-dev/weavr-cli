@@ -30,7 +30,7 @@ pub const PROTOCOL: u32 = 1;
 /// in [`Response::Ended`]; panes keep the agents that ended with the service.
 ///
 /// 5: [`Request::OrderWorkspaces`]; the place of a workspace in a [`WorkspaceView`].
-pub const CONTRACT: u32 = 5;
+pub const CONTRACT: u32 = 6;
 
 /// Written by the running service to `daemon.json`; readable only by its user (K-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +70,19 @@ pub enum Request {
         alias: Option<String>,
         program: Option<String>,
         args: Vec<String>,
+        cwd: PathBuf,
+        cols: u16,
+        rows: u16,
+    },
+    /// Starts an AI tool in a terminal of its own (`adapter-8`); [`Response::Session`].
+    StartAgent {
+        /// Its stable name or that of its program.
+        tool: String,
+        /// As the tool calls it.
+        model: Option<String>,
+        /// What it begins with.
+        task: Option<String>,
+        alias: Option<String>,
         cwd: PathBuf,
         cols: u16,
         rows: u16,
@@ -379,6 +392,14 @@ pub enum Request {
     },
     /// Which AI tools take questions, and which others are followed; [`Response::AgentTools`].
     AgentTools,
+    /// How the screen of the agent in a session is read (`adapter-7`); [`Response::Json`].
+    AgentExplain {
+        target: String,
+    },
+    /// The built-in template of a tool, by its name or its program's; [`Response::Json`].
+    AgentTemplate {
+        tool: String,
+    },
     /// Any request this build does not know; never sent. The service answers it with the code
     /// `unsupported_request` and goes on.
     #[serde(other)]
@@ -618,7 +639,23 @@ pub enum Response {
         added: Vec<String>,
         /// Such files that cannot be read.
         broken: Vec<String>,
+        /// The stable names of those that [`Request::StartAgent`] takes. Empty from a service
+        /// that does not say.
+        #[serde(default)]
+        starting: Vec<String>,
+        /// Those of them that have no adapter and are on this computer.
+        #[serde(default)]
+        others: Vec<OtherTool>,
     },
+}
+
+/// A tool that Weavr knows from a template only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtherTool {
+    /// What [`Request::StartAgent`] takes.
+    pub id: String,
+    pub name: String,
+    pub program: String,
 }
 
 /// Why the relay did not do what it was asked.
@@ -784,7 +821,7 @@ pub enum LinkState {
     /// The relay no longer accepts this device; local use goes on.
     Removed,
     /// Logged in, but the credential cannot be read from the secure store (for example after
-    /// a reboot on some systems): not the same as removed (B3 review).
+    /// a reboot on some systems): not the same as removed.
     CredentialMissing,
 }
 

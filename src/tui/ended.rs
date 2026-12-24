@@ -13,7 +13,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use weavr_types::{Continues, PaneId, Provider, SessionId, tool_in, workspace_key};
 
-use super::app::{App, Effect, collect_sessions, nonzero};
+use super::app::{App, Effect, nonzero};
 use super::hits::{clip, contains, width};
 use super::launch::What;
 use super::overlay::{Action, Item, wrap};
@@ -206,7 +206,7 @@ impl App {
         let mut shown = Vec::new();
         match (self.alone(), self.layout.active()) {
             (Some(_), _) => shown.extend(self.terminal_in_focus()),
-            (None, Some(tab)) => collect_sessions(&tab.root, &mut shown),
+            (None, Some(tab)) => shown.extend(tab.root.sessions()),
             (None, None) => {}
         }
         let ended = |id: &&&SessionId| self.sessions.get(**id).is_some_and(|s| s.ended.is_some());
@@ -266,7 +266,7 @@ impl App {
         let tabs = self.layout.tabs.iter().enumerate();
         let ended = tabs.filter(|(_, tab)| {
             let mut shown = Vec::new();
-            collect_sessions(&tab.root, &mut shown);
+            shown.extend(tab.root.sessions());
             shown.iter().all(over)
         });
         ended.map(|(index, _)| index).collect()
@@ -319,7 +319,7 @@ impl App {
         if at.zip(since).is_some_and(early) {
             return true;
         }
-        let what = self.started.get(id).copied().unwrap_or(What::Shell);
+        let what = self.started.get(id).cloned().unwrap_or(What::Shell);
         let program = self.endings.program(id);
         // A service from before it told the program knows only this interface's own choice.
         let told = program.is_some_and(|p| p.program.is_some() || what == What::Shell);
@@ -496,13 +496,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
+    use crate::tui::testing::{rows, sid};
+
     use weavr_types::{Layout, Provider, SessionState, SplitDir};
 
     use super::super::app::Workspace;
     use super::super::keys::{MouseButton, MouseEvent, MouseKind};
-    use super::super::view;
+
     use super::super::watch::Mark;
     use super::*;
     use crate::messages::Messages;
@@ -510,10 +510,6 @@ mod tests {
     const AREA: Rect = Rect::new(0, 0, 80, 24);
     const HERE: &str = "C:/code/shop-api";
     const THERE: &str = "C:/code/shop-web";
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     fn told(id: &SessionId, program: Option<&str>, args: &[&str]) -> SessionView {
         SessionView {
@@ -544,19 +540,10 @@ mod tests {
         let workspace = |path: &str| Workspace {
             path: path.into(),
             title: None,
-            running: 1,
             place: None,
         };
         app.set_workspaces(vec![workspace(HERE), workspace(THERE)]);
         app
-    }
-
-    fn rows(app: &App, size: (u16, u16)) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
-        terminal.draw(|f| view::render(app, f)).unwrap();
-        let buffer = terminal.backend().buffer().clone();
-        let row = |y| (0..size.0).map(|x| buffer[(x, y)].symbol()).collect();
-        (0..size.1).map(row).collect()
     }
 
     fn click(app: &mut App, text: &str, at: Instant) -> Vec<Effect> {
@@ -819,7 +806,7 @@ mod tests {
         let mut app = app("en");
         let pane = app.focused_pane().unwrap();
         let what = What::Tool(Provider::OpenCode);
-        app.started.insert(sid('a'), what);
+        app.started.insert(sid('a'), what.clone());
         app.started_with(sid('a'), &told(&sid('a'), None, &[]));
         app.on_ended(&sid('a'), None);
         assert!(rows(&app, (80, 24))[22].contains(" Ended  [Start again] "));
