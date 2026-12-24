@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use crate::tui::testing::sid;
 use std::num::NonZeroU16;
 
 use weavr_types::Layout;
@@ -154,10 +155,6 @@ fn what_a_program_hides_does_not_lead_anywhere() {
 }
 
 // --- in the interface ---
-
-fn sid(c: char) -> SessionId {
-    SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-}
 
 fn app(output: &str) -> App {
     let mut app = App::new(

@@ -169,6 +169,7 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing::sid;
     use std::time::{Duration, Instant};
 
     use ratatui::layout::Rect;
@@ -182,10 +183,6 @@ mod tests {
     const AREA: Rect = Rect::new(0, 0, 100, 30);
     const ASKS: &[u8] = b"\x1b[?2004h";
     const NOWHERE: &str = "Nothing was pasted: no program runs there.";
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     /// "api" has the keyboard, "tests" is beside it.
     fn app() -> App {

@@ -33,6 +33,7 @@ fn wr_ui_08_the_help_speaks_the_language_of_weavr() {
     assert_eq!(chosen, english, "WEAVR_LANG comes before the setting");
     let alone = run(&home, &[], None);
     assert_eq!(alone, (Some(2), String::new(), turkish), "for a script");
+    assert!(!home.path().join("daemon.json").exists(), "nothing started");
 }
 
 #[test]

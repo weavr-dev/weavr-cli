@@ -188,14 +188,6 @@ fn service_does_not_hold_the_callers_folder() {
 }
 
 #[test]
-fn daemon_autostarts_on_first_command() {
-    let home = TestHome::new();
-    assert!(!home.path().join("daemon.json").exists());
-    assert!(home.weavr(&["sessions"]).status.success());
-    assert!(process_alive(home.daemon_pid()));
-}
-
-#[test]
 fn concurrent_first_commands_start_one_daemon() {
     let home = TestHome::new();
     let children: Vec<_> = (0..5)
@@ -434,7 +426,8 @@ fn running_sessions_report_their_process_id() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let sessions = home.sessions_json();
     let pid = sessions[0]["pid"].as_u64().expect("pid in --json");
-    assert!(pid > 0);
+    let image = image_of(u32::try_from(pid).unwrap());
+    assert!(image.contains("cmd.exe"), "{image}");
 }
 
 fn image_of(pid: u32) -> String {

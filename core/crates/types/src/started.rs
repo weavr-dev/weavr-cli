@@ -52,6 +52,14 @@ fn tool_at(path: &str) -> Option<Provider> {
     Provider::from_program(script.unwrap_or(&name))
 }
 
+/// The tool whose `script` Node.js, the `program`, runs: `…/bin/codex.js`.
+fn tool_of_script(program: &str, script: &str) -> Option<Provider> {
+    let name = |path: &str| path.rsplit(['/', '\\']).next().map(str::to_ascii_lowercase);
+    let node = matches!(name(program)?.as_str(), "node" | "node.exe");
+    let script = node.then(|| name(script))??;
+    Provider::from_program(script.strip_suffix(".js")?)
+}
+
 /// The tool that such a program and its arguments run, and where its own arguments begin: one
 /// started by [`below_a_shell`], or directly. `None` for anything else, a shell in which the
 /// person started a tool among them.
@@ -59,6 +67,13 @@ pub fn tool_in(program: Option<&str>, args: &[String]) -> Option<(Provider, usiz
     let program = program?;
     if let Some(tool) = tool_at(program) {
         return Some((tool, 0));
+    }
+    if tool_at(program.trim_end_matches(".exe")).is_none()
+        && let Some(tool) = args
+            .first()
+            .and_then(|script| tool_of_script(program, script))
+    {
+        return Some((tool, 1));
     }
     let words: Vec<&str> = args.iter().take(4).map(String::as_str).collect();
     match words[..] {
@@ -98,6 +113,12 @@ mod tests {
         assert_eq!(tool_in(Some(r"C:\bin\Claude.exe"), &[]), claude);
         assert_eq!(tool_in(Some("/usr/bin/claude"), &["-c".into()]), claude);
         assert_eq!(tool_in(None, &[]), None);
+        // One that npm installed as a script, and any other script.
+        let args = [r"C:\npm\node_modules\@tool\codex\bin\codex.js", "-m"].map(str::to_owned);
+        let found = tool_in(Some(r"C:\nodejs\node.exe"), &args);
+        assert_eq!(found, Some((Provider::Codex, 1)));
+        let args = ["claude".to_owned()];
+        assert_eq!(tool_in(Some("node"), &args), None);
         let args = ["/c", "echo", "claude"].map(str::to_owned);
         assert_eq!(tool_in(Some("cmd.exe"), &args), None);
         let args = ["-i", "-c", "claude; rm -r x", "/bin/sh"].map(str::to_owned);

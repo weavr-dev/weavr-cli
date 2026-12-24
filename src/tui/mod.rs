@@ -35,6 +35,8 @@ pub mod questions;
 pub mod shares;
 pub mod sharing;
 pub mod shown;
+#[cfg(test)]
+mod testing;
 pub mod theme;
 pub mod toasts;
 pub mod tree;
@@ -56,13 +58,13 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
-use weavr_types::{Layout, PaneId, PaneNode, SessionId, SessionState};
+use weavr_types::{Layout, PaneId, SessionId, SessionState};
 
 use crate::account;
 use crate::attach::terminal::{self, RawTerminal};
 use crate::browsers::FEW;
 use crate::commands::{
-    Failure, Outcome, browser_url, interactive, open_browser, printable, remote_failure,
+    Failure, Outcome, browser_url, call, interactive, open_browser, printable, remote_failure,
     start_failure, unexpected,
 };
 use crate::ipc::{
@@ -115,16 +117,14 @@ pub(crate) async fn run(
     .map_err(|e| unexpected(m, e))?;
     let (cols, rows) = terminal::size();
     let lost: Vec<String> = conn.lost.iter().map(|s| s.alias.clone()).collect();
-    let reply = conn
-        .call(Request::OpenWorkspace {
-            path: path.clone(),
-            cols,
-            rows,
-            empty: false,
-            ended: true,
-        })
-        .await
-        .map_err(|e| unexpected(m, e))?;
+    let request = Request::OpenWorkspace {
+        path: path.clone(),
+        cols,
+        rows,
+        empty: false,
+        ended: true,
+    };
+    let reply = call(&mut conn, m, request).await?;
     if let Response::Error { code } = &reply {
         return Err(start_failure(m, code, "", &path));
     }
@@ -138,7 +138,7 @@ pub(crate) async fn run(
         return Err(unexpected(m, format!("{reply:?}")));
     };
     if !interactive() || !std::io::stdout().is_terminal() {
-        let panes: usize = layout.tabs.iter().map(|t| count_panes(&t.root)).sum();
+        let panes: usize = layout.tabs.iter().map(|t| t.root.leaves().len()).sum();
         let running = sessions.iter().filter(|s| s.state == SessionState::Running);
         let running = running.count();
         println!(
@@ -272,13 +272,6 @@ fn tell_terminal(sequence: &[u8]) {
     let mut out = std::io::stdout();
     let _ = out.write_all(sequence);
     let _ = out.flush();
-}
-
-fn count_panes(node: &PaneNode) -> usize {
-    match node {
-        PaneNode::Leaf { .. } => 1,
-        PaneNode::Split { first, second, .. } => count_panes(first) + count_panes(second),
-    }
 }
 
 /// The whole terminal. Asked with every `TICK` only: on Windows each question is several round
@@ -516,7 +509,7 @@ enum Report {
     /// What a folder named in the folder field holds.
     Folder(folders::Inside),
     /// The AI tools on this computer.
-    Tools(Vec<weavr_types::Provider>),
+    Tools(Vec<weavr_types::Provider>, Vec<ipc::OtherTool>),
     /// A sentence about the change, and an invite's link.
     Changed(Result<(Option<String>, Option<String>), String>),
 }
@@ -538,11 +531,31 @@ fn decision_said(texts: &Messages, item: &Value) -> Option<String> {
 impl Service<'_> {
     /// Looks for the AI tools in a thread of its own: a folder on the `PATH` can be slow.
     fn find_tools(&self) {
-        let reports = self.reports.clone();
-        std::thread::spawn(move || {
-            let all = weavr_types::Provider::ALL.into_iter();
-            let found = all.filter(|p| launch::find(*p).is_some()).collect();
-            let _ = reports.send(Report::Tools(found));
+        let (paths, reports) = (self.paths.clone(), self.reports.clone());
+        tokio::spawn(async move {
+            // A thread of its own: leaving the interface must not wait for a folder on another
+            // computer.
+            let (tell, told) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let all = weavr_types::Provider::ALL.into_iter();
+                let _ = tell.send(all.filter(|p| launch::find(*p).is_some()).collect());
+            });
+            let found = told.await.unwrap_or_default();
+            // On a connection of its own, so that nothing waits for it. An older service does
+            // not name them.
+            let asked = async {
+                ipc::connect(&paths)
+                    .await
+                    .ok()?
+                    .call(Request::AgentTools)
+                    .await
+                    .ok()
+            };
+            let others = match asked.await {
+                Some(Response::AgentTools { others, .. }) => others,
+                _ => Vec::new(),
+            };
+            let _ = reports.send(Report::Tools(found, others));
         });
     }
 
@@ -580,13 +593,13 @@ impl Service<'_> {
         });
     }
 
-    /// Sends a request that only a person may make, beside the interface: checking who asks and
-    /// reaching the relay both take a moment.
     /// Whoever asks the service for an answer has read it, for every surface.
     async fn answer_read(&mut self, request_id: String) {
         let _ = self.conn.call(Request::Conversation { request_id }).await;
     }
 
+    /// Sends a request that only a person may make, beside the interface: checking who asks and
+    /// reaching the relay both take a moment.
     fn person_asks(
         &self,
         app: &App,
@@ -865,7 +878,7 @@ impl Service<'_> {
             }
             Report::Projects { list, home } => app.projects_found(list, home),
             Report::Folder(inside) => app.folder_seen(inside),
-            Report::Tools(found) => app.tools_found(found),
+            Report::Tools(found, others) => app.tools_found(found, others),
             Report::Terminated(refused) => {
                 if let Some(reason) = refused {
                     app.tell(reason);
@@ -1129,7 +1142,6 @@ impl Service<'_> {
     /// Brings the lists up to date: workspaces, sessions started or ended elsewhere and the
     /// inbox. A session started elsewhere is attached to the tab it was given.
     async fn refresh(&mut self, app: &mut App) {
-        let mut counts: HashMap<String, usize> = HashMap::new();
         let mut places = Vec::new();
         if let Ok(Response::Sessions { sessions }) = self.conn.call(Request::ListSessions).await {
             let here = weavr_types::workspace_key(&app.workspace);
@@ -1168,7 +1180,6 @@ impl Service<'_> {
                         folder: session.workspace,
                     });
                 }
-                *counts.entry(key.clone()).or_default() += 1;
                 places.push((session.id, key));
             }
             let now = crate::output::iso8601_utc(crate::output::now_ms());
@@ -1189,10 +1200,6 @@ impl Service<'_> {
             let mut listed: Vec<Workspace> = workspaces
                 .into_iter()
                 .map(|w| Workspace {
-                    running: counts
-                        .get(&weavr_types::workspace_key(&w.path))
-                        .copied()
-                        .unwrap_or(0),
                     path: w.path,
                     title: w.title,
                     place: w.place,
@@ -1315,16 +1322,12 @@ impl Service<'_> {
                         found = file;
                     }
                     let shell = std::env::var("SHELL").ok();
-                    let (program, args) = what.command(cfg!(windows), &found, shell.as_deref());
-                    let (cols, rows) = terminal::size();
-                    let request = Request::StartSession {
-                        alias: app.name_to_start(pane, what),
-                        program,
-                        args,
+                    let new = launch::New {
+                        alias: app.name_to_start(pane, &what),
                         cwd: app.workspace.clone(),
-                        cols,
-                        rows,
+                        size: terminal::size(),
                     };
+                    let request = what.clone().request(new, &found, shell.as_deref());
                     let (id, still) = self.start(app, pane, request).await?;
                     if let Some(id) = id {
                         app.started.insert(id, what);
@@ -1572,6 +1575,7 @@ impl Service<'_> {
                             answering,
                             added,
                             broken,
+                            ..
                         }) => {
                             app.answering = Some(answering);
                             let shown =

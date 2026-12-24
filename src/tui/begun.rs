@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use weavr_types::{Layout, PaneId, SessionId};
 
-use super::app::{App, leaf_session};
+use super::app::App;
 use super::watch::Mark;
 
 const PASTED: &[u8] = b"\x1b[200~";
@@ -194,7 +194,7 @@ impl App {
                 self.layout
                     .tabs
                     .iter()
-                    .position(|t| leaf_session(&t.root, p).is_some())
+                    .position(|t| t.root.leaf(p).is_some())
             });
             if let (Some(pane), Some(tab)) = (pane, tab)
                 && self.session_in(pane).is_none()
@@ -218,6 +218,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing::sid;
     use std::time::{Duration, Instant};
 
     use ratatui::layout::Rect;
@@ -231,10 +232,6 @@ mod tests {
     const AREA: Rect = Rect::new(0, 0, 100, 30);
     const GONE: &str = "Pane closed: click where you want to go on";
     const NOTHING: &str = "Nothing started: click where you want to go on";
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     /// "api" has the keyboard, "tests" is beside it, "logs" is in a second tab.
     fn app() -> App {

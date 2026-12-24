@@ -90,17 +90,13 @@ pub(super) fn unlisted(elsewhere: &[Elsewhere], listed: &[Workspace]) -> Vec<Wor
         if known.contains(&key) {
             continue;
         }
-        match more.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, workspace)) => workspace.running += 1,
-            None => {
-                let workspace = Workspace {
-                    path: terminal.folder.clone(),
-                    title: None,
-                    running: 1,
-                    place: None,
-                };
-                more.push((key, workspace));
-            }
+        if !more.iter().any(|(k, _)| *k == key) {
+            let workspace = Workspace {
+                path: terminal.folder.clone(),
+                title: None,
+                place: None,
+            };
+            more.push((key, workspace));
         }
     }
     more.into_iter().map(|(_, workspace)| workspace).collect()
@@ -695,6 +691,7 @@ impl App {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use crate::tui::testing::sid;
 
     fn node(index: usize, work: usize, agent: bool, marked: bool, pinned: bool) -> Node {
         Node {
@@ -864,10 +861,6 @@ mod tests {
         assert_eq!(widths, [0, 22, 22, 28, 28]);
     }
 
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
-
     fn elsewhere(c: char, alias: &str, folder: &str) -> Elsewhere {
         Elsewhere {
             id: sid(c),
@@ -921,11 +914,8 @@ mod tests {
     #[test]
     fn a_folder_nobody_opened_is_listed_when_something_runs_there() {
         let app = app();
-        let web = app
-            .workspaces()
-            .iter()
-            .find(|w| w.path.ends_with("shop-web"));
-        assert_eq!(web.unwrap().running, 2);
+        let mut folders = app.workspaces().iter();
+        assert!(folders.any(|w| w.path.ends_with("shop-web")));
         assert_eq!(app.workspaces().len(), 2, "each folder once");
         assert!(unlisted(&app.elsewhere, app.workspaces()).is_empty());
     }

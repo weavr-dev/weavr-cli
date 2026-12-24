@@ -11,6 +11,7 @@ use crate::agents::{self, AgentJson, AnswerJson};
 use crate::commands::{Outcome, core_failure, unexpected};
 use crate::ipc::{Asker, Connection, Request, Response};
 use crate::messages::Messages;
+use crate::output::SessionJson;
 
 /// The MCP revision this server speaks when the client does not say.
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -18,7 +19,8 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const ASK_TIMEOUT_SECS: u64 = 300;
 
 /// Tool descriptions are read by agents, not people, so they are not in the catalog.
-fn tools() -> Value {
+fn tools(startable: &[String]) -> Value {
+    let here = json!({"type": "string", "description": "A session here by alias or id."});
     let target = json!({"type": "string", "description": "A session here by alias or id, or a teammate's shared session as @login/alias."});
     json!([
         {
@@ -42,6 +44,33 @@ fn tools() -> Value {
                     "wait_seconds": {"type": "integer", "description": "Teammates only: how long to wait for the answer before returning the state (0 by default)."}
                 },
                 "required": ["target", "question"]
+            }
+        },
+        {
+            "name": "start_agent",
+            "description": "Start another AI agent in a terminal of its own on this computer, for work that can go on beside yours. It has the user's permissions and asks for its own. It sees nothing of your conversation: say in `task` what to do, in which files, and what to report at the end. Then call wait_for_agent, and ask_agent for the report. Another model means another agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool": {"type": "string", "enum": startable},
+                    "task": {"type": "string"},
+                    "model": {"type": "string", "description": "As the tool calls it; for opencode as provider/model. The tool's own choice without it."},
+                    "name": {"type": "string", "description": "What to call the terminal."},
+                    "cwd": {"type": "string", "description": "The folder it works in; this one without it."}
+                },
+                "required": ["tool", "task"]
+            }
+        },
+        {
+            "name": "wait_for_agent",
+            "description": "Wait until the agent in a session here stops working. `state` is idle (done), blocked (it asks its user something), gone (it ended), busy (the time was over) or unknown (the time was over and its screen does not tell).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": here,
+                    "timeout_seconds": {"type": "integer", "description": "How long at most (60 by default, 600 at most)."}
+                },
+                "required": ["target"]
             }
         },
         {
@@ -73,6 +102,39 @@ fn refusal(m: &Messages, target: &str, e: agents::CoreError) -> Value {
     let code = e.code().to_owned();
     let message = core_failure(m, target, e).message;
     tool_result(json!({"error": code, "message": message}), true)
+}
+
+/// The same path as `weavr agents start`.
+async fn start_agent(conn: &mut Connection, m: &Messages, args: &Value) -> Value {
+    let given = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_owned);
+    let new = agents::New {
+        tool: given("tool").unwrap_or_default(),
+        task: given("task"),
+        model: given("model"),
+        name: given("name"),
+        cwd: given("cwd").map(Into::into),
+    };
+    match agents::start(conn, m, new).await {
+        Ok(session) => tool_result(json!(SessionJson::from(&session)), false),
+        Err(e) => {
+            let refused = json!({"error": e.code, "message": e.failure.message});
+            tool_result(refused, true)
+        }
+    }
+}
+
+/// The same path as `weavr agents wait`.
+async fn wait_for_agent(conn: &mut Connection, m: &Messages, target: &str, secs: u64) -> Value {
+    let waited = match agents::resolve(conn, target).await {
+        Ok(session) => agents::wait(conn, &session, Duration::from_secs(secs))
+            .await
+            .map(|ended| agents::WaitedJson::new(&session, ended)),
+        Err(e) => Err(e),
+    };
+    match waited {
+        Ok(waited) => tool_result(json!(waited), false),
+        Err(e) => refusal(m, target, e),
+    }
 }
 
 /// A question to a teammate's session: the same path as `weavr ask @login/alias`.
@@ -192,6 +254,11 @@ async fn call_tool(
                 Err(e) => refusal(m, &target, e),
             }
         }
+        "start_agent" => start_agent(conn, m, args).await,
+        "wait_for_agent" => {
+            let secs = args.get("timeout_seconds").and_then(Value::as_u64);
+            wait_for_agent(conn, m, &target, secs.unwrap_or(60).min(600)).await
+        }
         "ask_agent" => {
             let question = args
                 .get("question")
@@ -240,7 +307,7 @@ async fn handle(
             )
         }
         "ping" => reply(&id, json!({})),
-        "tools/list" => reply(&id, json!({"tools": tools()})),
+        "tools/list" => reply(&id, json!({"tools": tools(&agents::startable(conn).await)})),
         "tools/call" => {
             let name = params
                 .get("name")

@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
-use weavr_types::{Continues, PaneId, PaneNode, SessionId};
+use weavr_types::{Continues, PaneId, SessionId};
 
 use super::app::{App, Effect};
 use super::ended::Again;
@@ -26,16 +26,6 @@ struct Offer {
     pieces: Vec<(Rect, String, Option<Action>)>,
 }
 
-fn panes_in(node: &PaneNode, out: &mut Vec<(PaneId, SessionId)>) {
-    match node {
-        PaneNode::Leaf { pane, session } => out.extend(session.clone().map(|s| (*pane, s))),
-        PaneNode::Split { first, second, .. } => {
-            panes_in(first, out);
-            panes_in(second, out);
-        }
-    }
-}
-
 impl App {
     /// Whether the conversation of the tool that ended in `pane` goes on.
     pub(super) fn goes_on(&self, pane: PaneId) -> Option<Continues> {
@@ -46,8 +36,8 @@ impl App {
     /// The panes with a tool that ended with the service and can go on, tab by tab.
     fn left_here(&self) -> Vec<(PaneId, SessionId)> {
         let mut panes = Vec::new();
-        for tab in &self.layout.tabs {
-            panes_in(&tab.root, &mut panes);
+        for (pane, session) in self.layout.tabs.iter().flat_map(|t| t.root.leaves()) {
+            panes.extend(session.map(|id| (pane, id.clone())));
         }
         let away = &self.settings.not_continued;
         panes.retain(|(pane, id)| {
@@ -207,23 +197,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing::{rows as screen, sid};
     use std::time::Instant;
 
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use weavr_types::{Layout, SessionState};
 
     use super::super::keys::{MouseButton, MouseEvent, MouseKind};
-    use super::super::view;
+
     use super::*;
     use crate::ipc::SessionView;
     use crate::messages::Messages;
 
     const AREA: Rect = Rect::new(0, 0, 100, 24);
-
-    fn sid(c: char) -> SessionId {
-        SessionId::parse(&format!("ses_{}", c.to_string().repeat(32))).unwrap()
-    }
 
     /// As after a restart of the computer: a tool in each of the tabs, none of them runs.
     fn app(tools: &[(char, Continues)]) -> App {
@@ -262,14 +247,6 @@ mod tests {
         app.layout.active_tab = 0;
         app.offer_to_go_on();
         app
-    }
-
-    fn screen(app: &App, size: (u16, u16)) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
-        terminal.draw(|f| view::render(app, f)).unwrap();
-        let buffer = terminal.backend().buffer().clone();
-        let row = |y| (0..size.0).map(|x| buffer[(x, y)].symbol()).collect();
-        (0..size.1).map(row).collect()
     }
 
     fn click(app: &mut App, text: &str) -> Vec<Effect> {

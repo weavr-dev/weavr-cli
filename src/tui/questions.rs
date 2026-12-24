@@ -745,6 +745,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use crate::tui::testing;
     use serde_json::{Value, json};
     use weavr_types::{Layout, SessionId};
 
@@ -896,16 +897,7 @@ mod tests {
     }
 
     fn rows(app: &App, area: Rect) -> String {
-        let backend = ratatui::backend::TestBackend::new(area.width, area.height);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        let draw = |f: &mut ratatui::Frame<'_>| super::super::view::render(app, f);
-        terminal.draw(draw).unwrap();
-        let buffer = terminal.backend().buffer();
-        let row = |y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
-        (0..area.height)
-            .map(row)
-            .collect::<Vec<String>>()
-            .join("\n")
+        testing::rows(app, (area.width, area.height)).join("\n")
     }
 
     fn taken(id: &str) -> Value {

@@ -485,6 +485,7 @@ pub(super) fn request(share: &TeamShare, text: &str) -> Request {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
+    use crate::tui::testing;
     use ratatui::layout::Rect;
     use serde_json::json;
     use weavr_types::Layout;
@@ -589,12 +590,7 @@ mod tests {
     }
 
     fn rows(app: &App) -> String {
-        let backend = ratatui::backend::TestBackend::new(AREA.width, AREA.height);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        let draw = |f: &mut ratatui::Frame<'_>| super::super::view::render(app, f);
-        terminal.draw(draw).unwrap();
-        let cells = terminal.backend().buffer().content().iter();
-        cells.map(|c| c.symbol()).collect()
+        testing::rows(app, (AREA.width, AREA.height)).concat()
     }
 
     /// A refusal is no answer: it is said as what it is, and nothing looks like one to read.

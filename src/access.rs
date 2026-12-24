@@ -10,8 +10,8 @@ use weavr_types::{ApprovalMode, Capability, Scope};
 
 use crate::commands::{
     EXIT_REFUSED, EXIT_UNEXPECTED, EXIT_UNREACHABLE, EXIT_USAGE, Failure, Outcome, account_failure,
-    account_here, ambiguous, call, confirmed, failure, interactive, logged_in, print_json,
-    printable, remote_failure, text_field, unexpected,
+    account_here, ambiguous, call, confirmed, failure, interactive, logged_in, not_found,
+    print_json, printable, remote_failure, text_field, unexpected,
 };
 use crate::ipc::{Connection, Request, Response, ShareWhat};
 use crate::messages::Messages;
@@ -52,10 +52,7 @@ pub(crate) struct Wanted {
 pub(crate) fn service_failure(m: &Messages, target: &str, reply: Response) -> Failure {
     let code = match reply {
         Response::NotFound => {
-            return failure(
-                EXIT_UNREACHABLE,
-                m.fmt("error.not_found", &[("target", target)]),
-            );
+            return not_found(m, target);
         }
         Response::Ambiguous { candidates } => return ambiguous(m, target, &candidates),
         Response::Error { code } => code,
@@ -153,12 +150,7 @@ pub async fn grant(conn: &mut Connection, paths: &StatePaths, m: &Messages, w: W
     let duration_secs = match w.duration.as_deref() {
         None => Some(DEFAULT_SECS),
         Some("unlimited") => None,
-        Some(text) => Some(crate::team::duration_secs(text).ok_or_else(|| {
-            failure(
-                EXIT_USAGE,
-                m.fmt("error.duration", &[("value", &printable(text))]),
-            )
-        })?),
+        Some(text) => Some(crate::team::duration(m, text)?),
     };
     // What it names, as the preview says it; the service looks it up again when it saves.
     let (what, name) = match &w.what {

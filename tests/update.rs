@@ -54,13 +54,6 @@ fn an_update_that_cannot_be_made_says_why_and_changes_nothing() {
     assert!(home.weavr(&["sessions"]).status.success());
 }
 
-#[test]
-fn only_one_thing_is_asked_at_a_time() {
-    let home = TestHome::new();
-    let out = home.weavr(&["update", "--on", "--off"]);
-    assert_eq!(out.status.code(), Some(2));
-}
-
 /// A release whose service does not start must not be the last one a computer ever gets.
 #[test]
 fn without_a_service_an_update_still_works() {

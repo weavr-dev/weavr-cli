@@ -42,6 +42,32 @@ pub enum PaneNode {
     },
 }
 
+impl PaneNode {
+    /// The panes with what they show, the first half of a split before the second.
+    pub fn leaves(&self) -> Vec<(PaneId, Option<&SessionId>)> {
+        match self {
+            PaneNode::Leaf { pane, session } => vec![(*pane, session.as_ref())],
+            PaneNode::Split { first, second, .. } => [first.leaves(), second.leaves()].concat(),
+        }
+    }
+
+    /// The sessions its panes show.
+    pub fn sessions(&self) -> Vec<&SessionId> {
+        self.leaves().into_iter().filter_map(|(_, s)| s).collect()
+    }
+
+    /// What `pane` shows; `None` when it is not here.
+    pub fn leaf(&self, pane: PaneId) -> Option<Option<&SessionId>> {
+        let mut leaves = self.leaves().into_iter();
+        leaves.find_map(|(p, session)| (p == pane).then_some(session))
+    }
+
+    pub fn pane_of(&self, session: &SessionId) -> Option<PaneId> {
+        let mut leaves = self.leaves().into_iter();
+        leaves.find_map(|(pane, s)| (s == Some(session)).then_some(pane))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tab {
     pub name: String,
@@ -390,15 +416,11 @@ impl Layout {
 
     /// Whether a pane shows the session, or its pane was closed while it went on.
     pub fn has(&self, session: &SessionId) -> bool {
-        fn shown(node: &PaneNode, session: &SessionId) -> bool {
-            match node {
-                PaneNode::Leaf { session: here, .. } => here.as_ref() == Some(session),
-                PaneNode::Split { first, second, .. } => {
-                    shown(first, session) || shown(second, session)
-                }
-            }
-        }
-        self.is_background(session) || self.tabs.iter().any(|tab| shown(&tab.root, session))
+        self.is_background(session)
+            || self
+                .tabs
+                .iter()
+                .any(|tab| tab.root.pane_of(session).is_some())
     }
 
     /// Whether `session` runs on without a pane because its pane was closed.
@@ -420,20 +442,8 @@ impl Layout {
 
     /// The sessions in the panes, tab by tab.
     pub fn sessions(&self) -> Vec<SessionId> {
-        fn collect(node: &PaneNode, out: &mut Vec<SessionId>) {
-            match node {
-                PaneNode::Leaf { session, .. } => out.extend(session.clone()),
-                PaneNode::Split { first, second, .. } => {
-                    collect(first, out);
-                    collect(second, out);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        self.tabs
-            .iter()
-            .for_each(|tab| collect(&tab.root, &mut out));
-        out
+        let shown = self.tabs.iter().flat_map(|tab| tab.root.sessions());
+        shown.cloned().collect()
     }
 
     /// Empties every pane whose session is not in `alive` (D-5).

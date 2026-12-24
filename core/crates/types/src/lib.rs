@@ -30,8 +30,8 @@ mod started;
 mod state;
 mod time;
 
-pub use agent::{AgentState, AnswerSource, Child, Kind, Stage};
-pub use alias::{Alias, AliasError, default_name, is_shown};
+pub use agent::{AgentState, AnswerSource, Child, Kind, Said, Stage};
+pub use alias::{Alias, AliasError, default_name, is_shown, shown_text};
 pub use capability::{
     ApprovalMode, Capability, LONGEST_SECS, Preview, Scope, bundle, normalize, preview,
 };
@@ -43,7 +43,7 @@ pub use layout::{
     Direction, Layout, MAX_RATIO, MIN_RATIO, PaneId, PaneNode, Rect, SplitDir, SplitHandle, Tab,
     pane_rects, split_border_at, workspace_key,
 };
-pub use provider::Provider;
+pub use provider::{ADD_MCP_TOOLS, Provider};
 pub use started::{Continues, below_a_shell, tool_in};
 pub use state::{SessionState, TermSize};
 pub use time::{iso8601_utc, ms_of_iso8601};
