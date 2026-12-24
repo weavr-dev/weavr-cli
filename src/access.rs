@@ -24,6 +24,25 @@ const DEFAULT_SECS: i64 = 3600;
 /// Stands for the whole team where a login goes; the login itself is written `@everyone`.
 const EVERYONE: &str = "everyone";
 
+/// What an owner can keep for themselves when they let somebody ask (`policy-3`), the most first,
+/// with its name in the command. A new grant starts with the second.
+pub(crate) const APPROVALS: [(&str, ApprovalMode); 4] = [
+    ("both", ApprovalMode::ManualBoth),
+    ("questions", ApprovalMode::Manual),
+    ("answers", ApprovalMode::AutoIntake),
+    ("nothing", ApprovalMode::Auto),
+];
+
+/// What the owner approves, in a few words.
+pub(crate) fn approves(m: &Messages, mode: ApprovalMode) -> String {
+    m.get(&format!("grant.approve.{}", mode.as_str()))
+}
+
+/// What that means, said before it is saved.
+pub(crate) fn approval_means(m: &Messages, mode: ApprovalMode) -> String {
+    m.get(&format!("grant.means.{}", mode.as_str()))
+}
+
 /// What a command names: a session, a workspace's folder, or with neither the whole computer.
 pub(crate) fn what(session: Option<String>, workspace: Option<PathBuf>) -> ShareWhat {
     match (session, workspace) {
@@ -42,7 +61,8 @@ pub(crate) struct Wanted {
     pub ask: bool,
     pub capabilities: Vec<String>,
     pub duration: Option<String>,
-    pub auto_accept: bool,
+    /// At which of the two steps its owner is asked: a name of [`APPROVALS`].
+    pub approve: Option<String>,
     pub team: Option<String>,
     pub yes: bool,
     pub json: bool,
@@ -118,13 +138,12 @@ fn human_duration(secs: i64) -> String {
 }
 
 /// What a wide or lasting grant means, said before it is saved (P-5): sessions and people that
-/// come later, no end, and questions that no longer ask first.
+/// come later, and no end.
 pub(crate) fn consequences(
     m: &Messages,
     everyone: bool,
     what: &ShareWhat,
     unlimited: bool,
-    auto_accept: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     match what {
@@ -138,15 +157,23 @@ pub(crate) fn consequences(
     if unlimited {
         lines.push(m.get("grant.means_unlimited"));
     }
-    if auto_accept {
-        lines.push(m.get("grant.means_auto_accept"));
-    }
     lines
 }
 
 pub async fn grant(conn: &mut Connection, paths: &StatePaths, m: &Messages, w: Wanted) -> Outcome {
     logged_in(conn, paths, m).await?;
     let capabilities = wanted_capabilities(m, &w)?;
+    let asks = capabilities.contains(&Capability::Ask);
+    let mode = match w.approve.as_deref() {
+        None => APPROVALS[1].1,
+        Some(name) => {
+            let known = APPROVALS.iter().find(|(known, _)| *known == name);
+            let unknown = || m.fmt("error.approve_unknown", &[("name", &printable(name))]);
+            known.ok_or_else(|| failure(EXIT_USAGE, unknown()))?.1
+        }
+    };
+    // Who may not ask gives nothing to approve.
+    let mode = if asks { mode } else { ApprovalMode::Manual };
     let duration_secs = match w.duration.as_deref() {
         None => Some(DEFAULT_SECS),
         Some("unlimited") => None,
@@ -207,8 +234,8 @@ pub async fn grant(conn: &mut Connection, paths: &StatePaths, m: &Messages, w: W
         lines.push(format!("  ✗ {}", capability_text(m, *c)));
     }
     lines.extend(through.clone());
-    let means = consequences(m, everyone, &what, duration_secs.is_none(), w.auto_accept);
-    lines.extend(means);
+    lines.extend(asks.then(|| approval_means(m, mode)));
+    lines.extend(consequences(m, everyone, &what, duration_secs.is_none()));
     if let Some(secs) = duration_secs {
         let duration = human_duration(secs);
         lines.push(m.fmt("grant.preview_until", &[("duration", &duration)]));
@@ -229,11 +256,7 @@ pub async fn grant(conn: &mut Connection, paths: &StatePaths, m: &Messages, w: W
         what: what.clone(),
         capabilities,
         duration_secs,
-        mode: if w.auto_accept {
-            ApprovalMode::AutoAccept
-        } else {
-            ApprovalMode::Manual
-        },
+        mode,
         team: team.map(|(id, _)| id),
     };
     match call(conn, m, request).await? {
@@ -367,12 +390,18 @@ pub async fn list(conn: &mut Connection, paths: &StatePaths, m: &Messages, json:
                 &[("team", &printable(&text_field(g, "team")))],
             ),
         };
-        let auto = match g["approval_mode"].as_str() {
-            Some("auto-accept") => format!("\t{}", m.get("grant.auto_accept")),
-            _ => String::new(),
+        let mode = ApprovalMode::parse(g["approval_mode"].as_str().unwrap_or_default());
+        let asks = g["capabilities"].as_array();
+        let asks = asks.is_some_and(|all| all.iter().any(|c| c == Capability::Ask.as_str()));
+        let approve = match asks {
+            true => format!(
+                "\t{}",
+                m.fmt("grant.approve", &[("what", &approves(m, mode))])
+            ),
+            false => String::new(),
         };
         let (place, caps, until) = (place(m, g), caps_of(m, g), until(m, g));
-        println!("  {who}\t{place}\t{caps}\t{until}{auto}");
+        println!("  {who}\t{place}\t{caps}\t{until}{approve}");
     }
     println!("{}", m.get("grants.received"));
     if received.is_empty() {

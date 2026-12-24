@@ -420,13 +420,12 @@ fn print_card(m: &Messages, item: &Value) {
                 let id = text_field(item, "request_id");
                 println!("{}", m.fmt("inbox.card_back_next", &[("id", &id)]));
             }
-            println!(
-                "{}",
-                m.fmt(
-                    "inbox.card_next_accept",
-                    &[("id", &text_field(item, "request_id"))]
-                )
-            );
+            let next = match item["approve_answer"] == true {
+                true => "inbox.card_next_accept_read",
+                false => "inbox.card_next_accept",
+            };
+            let id = text_field(item, "request_id");
+            println!("{}", m.fmt(next, &[("id", &id)]));
         }
         "running" => match waits_for(item) {
             Some(wait) => {

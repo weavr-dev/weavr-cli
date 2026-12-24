@@ -267,10 +267,7 @@ mod tests {
 
     /// An idle agent with `number` shells, or one whose screen does not tell.
     fn idle(number: Option<usize>) -> Sample {
-        let shell = Child {
-            kind: weavr_types::Kind::Shell,
-            name: None,
-        };
+        let shell = Child::new(weavr_types::Kind::Shell, None);
         Sample {
             background: number.map(|n| vec![shell; n]),
             ..sample("a", Stage::Idle)

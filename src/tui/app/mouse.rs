@@ -455,7 +455,11 @@ impl App {
             Target::AllWorkspaces => (None, TuiCommand::Workspaces),
             Target::Team => (None, TuiCommand::Team),
             Target::Settings => (None, TuiCommand::Settings),
-            Target::Terminal(index) | Target::Work(index, _) => {
+            Target::Work(index, work) => {
+                self.look_at_nth(index, work, effects);
+                return;
+            }
+            Target::Terminal(index) => {
                 self.go_to_nth(index, effects);
                 return;
             }

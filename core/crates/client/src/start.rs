@@ -116,7 +116,9 @@ pub fn installed_service(program: &Path) -> Option<String> {
 /// its log says why.
 pub fn run_service(paths: &StatePaths, program: &Path) -> Result<bool, ConnectError> {
     let core = service_program(program, std::env::var_os(CORE_ENV))?;
-    let mut child = Command::new(core)
+    let mut command = Command::new(core);
+    full_path(&mut command);
+    let mut child = command
         .arg(WITH_PARENT)
         .env("WEAVR_HOME", &paths.root)
         .stdin(Stdio::piped())
@@ -141,7 +143,17 @@ fn daemon_command(program: &Path, paths: &StatePaths) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    full_path(&mut command);
     command
+}
+
+/// An app that was started from its icon has a short `PATH`, and every terminal would get it from
+/// the service.
+fn full_path(command: &mut Command) {
+    #[cfg(unix)]
+    command.env("PATH", crate::search_path());
+    #[cfg(not(unix))]
+    let _ = command;
 }
 
 #[cfg(windows)]

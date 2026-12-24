@@ -659,6 +659,12 @@ impl App {
                 Action::ToggleSound,
             ),
             (
+                "tui.skill_offer",
+                !self.settings.no_skill_offer,
+                "skill_offer",
+                Action::ToggleSkillOffer,
+            ),
+            (
                 "tui.f1",
                 !self.settings.f1_to_programs,
                 "f1",
@@ -1053,6 +1059,7 @@ mod tests {
                     | Action::ToggleSound
                     | Action::ToggleMessages
                     | Action::ToggleF1
+                    | Action::ToggleSkillOffer
                     | Action::Paste(_)
                     | Action::MouseHelp
                     | Action::FontHelp

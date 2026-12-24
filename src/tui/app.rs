@@ -86,6 +86,10 @@ pub enum Effect {
     AnswerRead {
         id: String,
     },
+    /// Ask what this background work did so far.
+    LookAt {
+        id: String,
+    },
     Input {
         session: SessionId,
         bytes: Vec<u8>,
@@ -334,6 +338,7 @@ pub struct App {
     pub added_agents: (Vec<String>, Vec<String>),
     /// Where the installed tools read the Weavr skill, once looked for.
     pub skill: Vec<crate::skill::Place>,
+    pub(super) teaching: super::teaching::Teaching,
     pub labels: Labels,
     pub selection: Option<Selection>,
     /// The field that finds text in the terminal in use.
@@ -343,6 +348,8 @@ pub struct App {
     pub questions: Questions,
     /// Questions to teammates' agents, and what came of them.
     pub asking: Asking,
+    /// The background work in the open window.
+    pub(super) looked: Option<super::work::Looked>,
     pub shares: Shares,
     /// The person's own browsers (`remote-1`).
     pub browsers: Browsers,
@@ -473,6 +480,7 @@ impl App {
             other_tools: Vec::new(),
             answering: None,
             skill: Vec::new(),
+            teaching: Default::default(),
             added_agents: Default::default(),
             labels: Labels::from_messages(&texts),
             texts,
@@ -481,6 +489,7 @@ impl App {
             notice: None,
             questions: Questions::default(),
             asking: Asking::default(),
+            looked: None,
             shares: Shares::default(),
             browsers: Browsers::default(),
             share: None,

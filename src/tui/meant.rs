@@ -99,6 +99,7 @@ fn does_harm(action: &Action) -> bool {
         | Action::CloseTab(_)
         | Action::CloseEndedTabs
         | Action::NoneContinues
+        | Action::TeachLater
         | Action::Terminate(_)
         | Action::TerminateTab(..)
         | Action::ForgetWorkspace(_) => true,
@@ -151,7 +152,9 @@ fn does_harm(action: &Action) -> bool {
         | Action::AskTerminate(_)
         | Action::GoTo(_)
         | Action::GoToTab(_)
+        | Action::LookAt(..)
         | Action::ToggleF1
+        | Action::ToggleSkillOffer
         | Action::ShowUpdates
         | Action::MouseHelp
         | Action::FontHelp

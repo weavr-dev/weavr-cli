@@ -48,7 +48,10 @@ pub struct QuestionView {
     pub expires_ms: i64,
     /// The share let it in without asking.
     pub automatic: bool,
-    /// The agent open in the session answers it, and the answer goes by itself.
+    /// The agent's answer is shown to its owner before it goes (`policy-3`).
+    #[serde(default)]
+    pub approve_answer: bool,
+    /// The agent open in the session answers it.
     pub live: bool,
     /// While it is being answered: it waits for the agent, or for its owner to stop typing.
     pub queued: bool,
@@ -67,8 +70,6 @@ pub struct QuestionView {
 pub enum QuestionWay {
     /// Where it is open.
     Live,
-    /// Only in a separate read-only run: how its input row looks is not known.
-    Copy,
     /// No known agent is open there.
     None,
     /// Not at all: Weavr cannot have this tool answer. Its owner can write the answer, which is
@@ -140,7 +141,7 @@ mod tests {
             "from": "elif", "from_device": "pc", "session_id": "ses_1", "alias": "api",
             "question": "Hangi port?", "status": "delivered", "draft": null, "source": null,
             "detail": null, "created_ms": 1, "updated_ms": 2, "expires_ms": 3,
-            "automatic": false, "live": false, "queued": false, "stage": null, "way": "live",
+            "automatic": false, "approve_answer": true, "live": false, "queued": false, "stage": null, "way": "live",
         });
         let view: QuestionView = serde_json::from_value(question.clone()).unwrap();
         assert_eq!(view.way, Some(QuestionWay::Live));

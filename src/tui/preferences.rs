@@ -152,6 +152,12 @@ impl App {
                 Action::ToggleMessages,
             ),
             heading("agents"),
+            self.on_or_off(
+                "tui.skill_offer",
+                "skill_offer",
+                !self.settings.no_skill_offer,
+                Action::ToggleSkillOffer,
+            ),
             opens("tools", found, Page::Integrations),
             heading("away"),
             opens("team", team, Page::Team),

@@ -56,13 +56,14 @@ mod grants;
 pub mod messages;
 mod paths;
 mod platform;
+mod search;
 mod start;
 pub mod transport;
 mod watched;
 
 pub use account::{Account, account_file, is_safe_address, load_account};
 pub use attach::{AttachError, AttachEvent, AttachReader, AttachWriter, Attached};
-pub use computer::{installed, now_ms, user_home};
+pub use computer::{now_ms, user_home};
 pub use connection::{
     BUILD, ConnectError, Connection, built_at, connect, other_build, read_control, send_control,
     shutdown,
@@ -74,6 +75,7 @@ pub use messages::{
     RemoteStatus, Request, Response, SessionView, ShareWhat, UpdateView, WorkspaceView,
 };
 pub use paths::StatePaths;
+pub use search::{find, installed, search_path};
 pub use start::{
     UPDATE_ALONE, WITH_PARENT, connect_or_start, installed_service, run_service, update_alone,
 };

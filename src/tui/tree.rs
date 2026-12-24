@@ -640,7 +640,18 @@ impl App {
         });
     }
 
-    /// Does what a click on a terminal, or on work under it, asks for.
+    /// Does what a click on work under a terminal asks for.
+    pub(super) fn look_at_nth(&mut self, index: usize, work: usize, effects: &mut Vec<Effect>) {
+        let Some(terminal) = self.terminals().into_iter().nth(index) else {
+            return;
+        };
+        let child = terminal.children.get(work);
+        if !child.is_some_and(|child| self.look_at(&terminal.id, child, effects)) {
+            self.go_to(&terminal.id, effects);
+        }
+    }
+
+    /// Does what a click on a terminal asks for.
     pub(super) fn go_to_nth(&mut self, index: usize, effects: &mut Vec<Effect>) {
         if let Some(terminal) = self.terminals().into_iter().nth(index) {
             self.go_to(&terminal.id, effects);

@@ -109,6 +109,19 @@ pub(super) fn questions_in(list: &Value) -> Vec<QuestionView> {
     })
 }
 
+/// Asks what a piece of background work did so far (`adapter-11`).
+pub(super) fn look_at(paths: StatePaths, reports: mpsc::UnboundedSender<Report>, id: String) {
+    tokio::spawn(async move {
+        let mut conn = ipc::connect(&paths).await.ok()?;
+        let work = match conn.call(Request::Work { id: id.clone() }).await.ok()? {
+            Response::Work { work } => Some(work),
+            Response::NotFound => None,
+            _ => return None,
+        };
+        reports.send(Report::Work(id, work)).ok()
+    });
+}
+
 /// Asks how a terminal of another workspace ended. Nothing is reported when nobody knows, or
 /// when its owner ended it.
 pub(super) fn ask_ending(

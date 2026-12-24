@@ -68,6 +68,8 @@ impl App {
             Action::ContinueAll => self.continue_all(effects),
             Action::ChooseToContinue => self.choose_to_go_on(),
             Action::NoneContinues => self.none_goes_on(effects),
+            Action::TeachLater => self.teaching = super::super::teaching::Teaching::Later,
+            Action::ToggleSkillOffer => self.toggle_skill_offer(effects),
             Action::CloseEndedTabs => self.close_ended_tabs(effects),
             Action::NewTab => self.command(TuiCommand::NewTab, area, effects),
             Action::NewTerminal(pane) => {
@@ -93,6 +95,11 @@ impl App {
             }
             Action::Do(command) => self.command(command, area, effects),
             Action::GoTo(id) => self.go_to(&id, effects),
+            Action::LookAt(id, child) => {
+                if !self.look_at(&id, &child, effects) {
+                    self.go_to(&id, effects);
+                }
+            }
             Action::GoToTab(index) => {
                 if index < self.layout.tabs.len() && index != self.layout.active_tab {
                     self.layout.active_tab = index;
