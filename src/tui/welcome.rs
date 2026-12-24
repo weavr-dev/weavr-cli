@@ -367,7 +367,7 @@ mod tests {
         let mut app = fresh(language);
         app.welcome = None;
         let pane = app.focused_pane().unwrap();
-        app.on_keys(b"\x02x", whole(SMALL));
+        app.on_keys(b"\x02B", whole(SMALL));
         assert!(app.layout.active().is_none(), "{pane:?} was the only one");
         app
     }

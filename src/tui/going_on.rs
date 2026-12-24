@@ -1,6 +1,7 @@
 //! AI tools that ended with the computer or the local service: one line says how many were open
-//! here and takes up their conversations, all or one by one. Nothing starts by itself, and once
-//! the line was put away it does not come back for the same tools.
+//! here and takes up their conversations, all or one by one. That is for those that did not go
+//! on when their workspace was opened (`adapter-13`), and for everybody who turned that off.
+//! Once the line was put away it does not come back for the same tools.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -12,6 +13,8 @@ use super::app::{App, Effect};
 use super::ended::Again;
 use super::hits::{contains, width};
 use super::overlay::{Action, Item, Overlay, Panel};
+use crate::commands::start_failure;
+use crate::ipc::WentOn;
 
 /// So many that were put away are remembered; older ones are long gone.
 const REMEMBERED: usize = 64;
@@ -30,6 +33,29 @@ struct Offer {
 }
 
 impl App {
+    /// Says once how many went on by themselves, and which ones could not.
+    pub fn tell_went_on(&mut self, went_on: &[WentOn]) {
+        let on: Vec<&WentOn> = went_on.iter().filter(|w| w.new.is_some()).collect();
+        match on[..] {
+            [] => {}
+            [one] => {
+                let words = [("name", one.alias.as_str())];
+                self.say(self.texts.fmt("tui.went_on.one", &words));
+            }
+            _ => {
+                let count = on.len().to_string();
+                self.say(self.texts.fmt("tui.went_on.more", &[("count", &count)]));
+            }
+        }
+        for one in went_on {
+            if let Some(code) = &one.refused {
+                let why = start_failure(&self.texts, code, &one.alias, &self.workspace);
+                let words = [("name", one.alias.as_str()), ("why", &*why.message)];
+                self.say_failed(self.texts.fmt("tui.went_on.not", &words));
+            }
+        }
+    }
+
     /// Whether the conversation of the tool that ended in `pane` goes on.
     pub(super) fn goes_on(&self, pane: PaneId) -> Option<Continues> {
         let how = self.endings.continues(self.ended_in(pane)?)?;
@@ -250,6 +276,8 @@ mod tests {
                 args: Vec::new(),
                 continues: Some(*continues),
                 left: true,
+                started_by: None,
+                home: None,
             };
             app.started_with(id.clone(), &told);
             app.on_ended(&id, None);
@@ -340,6 +368,31 @@ mod tests {
         let single = app(&[('a', Continues::Yes), ('b', Continues::No)]);
         assert!(!screen(&single, (100, 24)).concat().contains("open here"));
         assert!(single.some_left(), "the command list has it");
+    }
+
+    #[test]
+    fn what_went_on_by_itself_is_said_once_and_what_could_not_with_its_reason() {
+        let went = |alias: &str, refused: Option<&str>| WentOn {
+            old: sid('a').to_string(),
+            alias: alias.into(),
+            new: refused.is_none().then(|| sid('b').to_string()),
+            refused: refused.map(Into::into),
+        };
+        let said = |went_on: &[WentOn]| {
+            let mut app = app(&[('a', Continues::No)]);
+            app.tell_went_on(went_on);
+            screen(&app, (100, 24)).join("\n")
+        };
+        assert!(!said(&[]).contains("went on"));
+        assert!(said(&[went("api", None)]).contains("api went on where it was"));
+        let gone = went("web", Some("program_missing"));
+        let shown = said(&[went("api", None), went("log", None), gone]);
+        assert!(
+            shown.contains("2 terminals went on where they were"),
+            "{shown}"
+        );
+        assert!(shown.contains("web did not go on"), "{shown}");
+        assert!(!shown.contains("program_missing"), "{shown}");
     }
 
     #[test]

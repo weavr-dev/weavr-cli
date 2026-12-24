@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "weavr-cli"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "clap",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "weavr-client"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "directories",
  "serde",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "weavr-types"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "serde",
 ]

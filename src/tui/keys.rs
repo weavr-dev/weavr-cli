@@ -18,6 +18,10 @@ pub enum TuiCommand {
     NextTab,
     PreviousTab,
     ClosePane,
+    /// Closes the pane and ends nothing.
+    Background,
+    /// Undoes the last closing.
+    TakeBack,
     TerminatePane,
     Help,
     /// The list of workspaces.

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::mouse::encode_mouse;
 use super::*;
+use crate::tui::closing::{Closing, Purpose};
 use crate::tui::keys::TuiCommand;
 use crate::tui::overlay::{self, Input};
 use crate::tui::testing::sid;
@@ -57,7 +58,7 @@ fn prefix_percent_splits_focused_pane() {
 }
 
 #[test]
-fn prefix_x_closes_view_but_not_session() {
+fn in_the_background_a_view_closes_but_not_its_session() {
     let mut app = app_with_one_session();
     app.layout.split(PaneId(0), SplitDir::SideBySide).unwrap();
     app.layout.move_focus(
@@ -69,7 +70,7 @@ fn prefix_x_closes_view_but_not_session() {
             height: 30,
         },
     );
-    let effects = app.on_keys(b"\x02x", AREA);
+    let effects = app.on_keys(b"\x02B", AREA);
     assert_eq!(effects, vec![Effect::SaveLayout]);
     assert!(app.sessions.contains_key(&sid('a')));
     assert!(app.session_in(PaneId(0)).is_none());
@@ -111,7 +112,7 @@ fn the_menu_of_an_ended_terminal_does_not_say_that_it_runs() {
         assert!(!menu.title.is_empty(), "it says whose menu it is");
         menu.items.last().unwrap().label.clone() + &menu.items[menu.items.len() - 2].label
     };
-    assert!(text(&app).contains("its terminal keeps running"));
+    assert!(text(&app).contains("End the program"));
     let id = app.session_in(app.focused_pane().unwrap()).unwrap().clone();
     app.on_ended(&id, Some(0));
     let said = text(&app);
@@ -278,16 +279,15 @@ fn pane_buttons_open_the_menu_and_close_that_pane() {
         "split stacked starts a shell"
     );
     assert_eq!(count(&app), 3);
-    // The left pane is now the top half; its close button closes it, its session lives on.
+    // The left pane is now the top half; its close button asks what goes on in it.
     app.focus(left);
     let close = pane_buttons(rect(&app, 0), left, &app.labels)[1].0;
     let (col, row) = center(close);
-    click(&mut app, col, row);
-    assert_eq!(count(&app), 2);
-    assert!(
-        app.sessions.contains_key(&sid('a')),
-        "closing a pane keeps its session"
-    );
+    let effects = app.on_mouse(press(col, row), AREA);
+    let sessions = vec![sid('a')];
+    let why = Purpose::Close(Closing::Pane(left));
+    assert_eq!(effects, [Effect::WhatGoesOn { sessions, why }]);
+    assert_eq!(count(&app), 3, "not before the answer");
 }
 
 fn count(app: &App) -> usize {
@@ -660,43 +660,6 @@ fn right_click_opens_the_menu_over_an_agent_that_has_the_mouse() {
 }
 
 #[test]
-fn a_tab_is_ended_with_its_sessions_from_its_menu_after_a_question() {
-    let (mut app, _, second) = split_app();
-    app.add_session(sid('b'), "web".into(), 40, 24);
-    app.layout.assign(second, sid('b'));
-    let (col, row) = center(place(&app, Target::Tab(0)));
-    app.on_mouse(right(col, row), AREA);
-    let both = vec![sid('a'), sid('b')];
-    assert!(choose(&mut app, &Action::AskTerminateTab(0)).is_empty());
-    let lines = menu(&app).lines.join(" ");
-    assert!(lines.contains("api") && lines.contains("web"), "{lines}");
-    assert_eq!(
-        menu(&app).items[menu(&app).selected].action,
-        Action::Dismiss
-    );
-    assert_eq!(
-        choose(&mut app, &Action::TerminateTab(0, both)),
-        vec![
-            Effect::Terminate { session: sid('a') },
-            Effect::Terminate { session: sid('b') },
-            Effect::SaveLayout
-        ]
-    );
-    assert!(app.layout.tabs.is_empty());
-}
-
-#[test]
-fn a_tab_that_changed_meanwhile_is_not_ended() {
-    let (mut app, _, _) = split_app();
-    app.act(Action::AskTerminateTab(0), AREA, &mut Vec::new());
-    app.layout.new_tab("yeni");
-    app.layout.close_tab(0);
-    let effects = choose(&mut app, &Action::TerminateTab(0, vec![sid('a')]));
-    assert!(effects.is_empty(), "{effects:?}");
-    assert_eq!(app.layout.tabs.len(), 1);
-}
-
-#[test]
 fn a_tab_is_shared_from_its_menu() {
     let (mut app, left, _) = split_app();
     app.layout.tabs[0].focus = left;
@@ -724,10 +687,12 @@ fn a_tab_is_renamed_and_closed_from_its_menu() {
     );
     assert_eq!(app.tab_label(0), "ön yüz");
     open(&mut app);
-    assert_eq!(
-        choose(&mut app, &Action::CloseTab(0)),
-        vec![Effect::SaveLayout]
-    );
+    let effects = choose(&mut app, &Action::CloseTab(0));
+    assert!(matches!(effects[..], [Effect::WhatGoesOn { .. }]));
+    open(&mut app);
+    let first = app.layout.tabs[0].root.leaves()[0].0;
+    let away = Action::ToBackground(Closing::Tab(first));
+    assert_eq!(choose(&mut app, &away), vec![Effect::SaveLayout]);
     assert!(app.layout.tabs.is_empty());
     assert_eq!(app.hidden_sessions(), vec![sid('a')], "its session runs on");
 }
@@ -1095,7 +1060,7 @@ fn a_closed_panes_session_is_listed_and_a_click_brings_it_back() {
     app.set_workspaces(Vec::new());
     app.assign(right, sid('b'), "web".into(), 40, 20);
     app.layout.tabs[0].focus = left;
-    app.on_keys(b"\x02x", AREA);
+    app.on_keys(b"\x02B", AREA);
     assert_eq!(app.hidden_sessions(), vec![sid('a')]);
     // Below what still has a pane.
     let effects = click_on(&mut app, Target::Terminal(1));
@@ -1111,7 +1076,7 @@ fn a_closed_panes_session_is_listed_and_a_click_brings_it_back() {
 fn ended_sessions_are_not_listed_as_background() {
     let (mut app, left, _) = split_app();
     app.layout.tabs[0].focus = left;
-    app.on_keys(b"\x02x", AREA);
+    app.on_keys(b"\x02B", AREA);
     app.on_ended(&sid('a'), Some(0));
     assert!(app.hidden_sessions().is_empty());
 }
@@ -1300,7 +1265,7 @@ fn right_click_does_not_copy_a_selection_that_is_no_longer_shown() {
     app.on_mouse(press(23, 2), AREA);
     app.on_mouse(drag(27, 2), AREA);
     app.on_mouse(release(27, 2), AREA);
-    app.command(TuiCommand::ClosePane, AREA, &mut Vec::new());
+    app.command(TuiCommand::Background, AREA, &mut Vec::new());
     let effects = app.on_mouse(right(80, 11), AREA);
     assert!(
         !effects.iter().any(|e| matches!(e, Effect::Copy { .. })),
@@ -1469,7 +1434,7 @@ fn what_was_started_while_the_interface_was_closed_has_a_tab_too() {
 fn a_session_whose_pane_was_closed_stays_in_the_background_list() {
     let (mut app, left, _) = split_app();
     app.focus(left);
-    app.command(TuiCommand::ClosePane, AREA, &mut Vec::new());
+    app.command(TuiCommand::Background, AREA, &mut Vec::new());
     let hidden = app.hidden_sessions();
     assert_eq!(hidden.len(), 1);
     // The interface was closed and opened again: only listed, not attached.

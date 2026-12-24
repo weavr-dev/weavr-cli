@@ -339,6 +339,38 @@ impl Layout {
         }
     }
 
+    /// Puts back a tab as it was before it, or a pane of it, was closed: to its place, in front.
+    /// Where its other panes were changed meanwhile, what was closed gets a tab of its own.
+    pub fn put_back(&mut self, index: usize, tab: Tab) {
+        let of = |tab: &Tab| -> Vec<PaneId> { tab.root.leaves().iter().map(|l| l.0).collect() };
+        let panes = of(&tab);
+        let rest = |other: &Tab| of(other).iter().any(|pane| panes.contains(pane));
+        let missing: Vec<SessionId> = {
+            let shown = self.sessions();
+            let all = tab.root.sessions().into_iter();
+            all.filter(|s| !shown.contains(s)).cloned().collect()
+        };
+        match self.tabs.iter().position(rest) {
+            Some(at) if of(&self.tabs[at]).iter().all(|pane| panes.contains(pane)) => {
+                self.tabs[at] = tab;
+                self.active_tab = at;
+            }
+            Some(_) => {
+                for session in &missing {
+                    let name = (self.tabs.len() + 1).to_string();
+                    let pane = self.new_tab(&name);
+                    self.assign(pane, session.clone());
+                }
+            }
+            None => {
+                let at = index.min(self.tabs.len());
+                self.tabs.insert(at, tab);
+                self.active_tab = at;
+            }
+        }
+        self.background.retain(|s| !missing.contains(s));
+    }
+
     /// Moves the tab at `from` to the place `to`; the tab in front stays in front.
     pub fn move_tab(&mut self, from: usize, to: usize) {
         if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
@@ -455,6 +487,16 @@ impl Layout {
                     *slot = None;
                 }
             });
+        }
+    }
+
+    /// Takes away the tabs in which no pane has a session. The tab in front stays in front, or
+    /// the one before it comes there.
+    pub fn drop_empty_tabs(&mut self) {
+        for index in (0..self.tabs.len()).rev() {
+            if self.tabs[index].root.sessions().is_empty() {
+                self.close_tab(index);
+            }
         }
     }
 
@@ -957,5 +999,33 @@ mod tests {
             PaneNode::Split { ratio_permille, .. } => *ratio_permille,
             PaneNode::Leaf { .. } => panic!("no split"),
         }
+    }
+
+    #[test]
+    fn a_closed_tab_or_pane_comes_back_to_its_place() {
+        let mut layout = Layout::new(Some(sid('a')));
+        let first = layout.active().unwrap().focus;
+        let second = layout.split(first, SplitDir::SideBySide).unwrap();
+        layout.assign(second, sid('b'));
+        let third = layout.new_tab("2");
+        layout.assign(third, sid('c'));
+        layout.active_tab = 0;
+        let before = layout.clone();
+        let tab = layout.tabs[0].clone();
+        layout.close_tab(0);
+        layout.put_back(0, tab.clone());
+        assert_eq!(layout, before);
+        layout.close(second);
+        layout.put_back(0, tab.clone());
+        assert_eq!(layout, before);
+        // Beside the rest of it something new was opened meanwhile: that stays.
+        layout.close(second);
+        let new = layout.split(first, SplitDir::Stacked).unwrap();
+        layout.assign(new, sid('d'));
+        layout.put_back(0, tab);
+        let all = [sid('a'), sid('d'), sid('c'), sid('b')];
+        assert_eq!(layout.sessions(), all);
+        assert_eq!(layout.active_tab, 2);
+        assert!(!layout.is_background(&sid('b')));
     }
 }

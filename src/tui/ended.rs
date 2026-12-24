@@ -83,6 +83,11 @@ impl Endings {
         self.seen.insert(id.clone());
     }
 
+    /// It goes on after all.
+    pub fn unwanted(&mut self, id: &SessionId) {
+        self.seen.remove(id);
+    }
+
     pub fn program(&self, id: &SessionId) -> Option<&Program> {
         self.programs.get(id)
     }
@@ -525,6 +530,8 @@ mod tests {
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             continues: None,
             left: false,
+            started_by: None,
+            home: None,
             unplaced: false,
         }
     }

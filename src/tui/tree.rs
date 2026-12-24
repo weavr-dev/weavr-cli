@@ -37,6 +37,9 @@ pub fn sidebar_width(total: u16) -> u16 {
     }
 }
 
+/// Further down the rows of helpers are not moved any more.
+const DEEPEST: usize = 3;
+
 /// A terminal that runs, in whichever workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terminal {
@@ -49,7 +52,11 @@ pub struct Terminal {
     pub agent: Option<String>,
     /// What the agent left running.
     pub children: Vec<Child>,
+    /// Where it runs, and the workspace that lists it.
     pub folder: PathBuf,
+    pub home: PathBuf,
+    /// So many starters stand above it.
+    pub depth: usize,
     /// Its workspace by its place in the list, and what that is called.
     pub workspace: Option<usize>,
     pub place: String,
@@ -71,6 +78,47 @@ impl Terminal {
             None => '·',
         }
     }
+}
+
+/// Where a session is listed (`session-10`, 2.3), and where it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub starter: Option<SessionId>,
+    pub home: PathBuf,
+    pub folder: PathBuf,
+}
+
+/// Each helper behind its starter, where both are in the same workspace; the others stay in
+/// their order.
+fn below_starters(
+    mut all: Vec<Terminal>,
+    starter: impl Fn(&SessionId) -> Option<SessionId>,
+) -> Vec<Terminal> {
+    let place = |t: &Terminal| (t.id.clone(), t.workspace);
+    let known: Vec<_> = all.iter().map(place).collect();
+    let above: Vec<Option<usize>> = known
+        .iter()
+        .map(|(id, workspace)| {
+            let starter = starter(id)?;
+            let there = |(id, w): &(SessionId, Option<usize>)| *id == starter && w == workspace;
+            known.iter().position(there)
+        })
+        .collect();
+    let mut order = Vec::new();
+    // From the last to the first: the first one is taken from the stack next.
+    let mut next: Vec<(usize, usize)> = (0..all.len())
+        .rev()
+        .filter(|i| above[*i].is_none())
+        .map(|i| (i, 0))
+        .collect();
+    while let Some((i, depth)) = next.pop() {
+        order.push(i);
+        all[i].depth = depth;
+        let helpers = (0..all.len()).rev().filter(|h| above[*h] == Some(i));
+        next.extend(helpers.map(|h| (h, depth + 1)));
+    }
+    let mut all: Vec<Option<Terminal>> = all.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| all[i].take()).collect()
 }
 
 /// A running terminal of another workspace, as the service lists it.
@@ -261,15 +309,19 @@ impl App {
             .collect();
         let ended = |id: &SessionId| self.sessions.get(id).is_some_and(|s| s.ended.is_some());
         let mut all: Vec<Terminal> = Vec::new();
-        let mut add = |id: SessionId, alias: &str, folder: &PathBuf, workspace: Option<usize>| {
+        let mut add = |id: SessionId, alias: &str, home: &PathBuf, workspace: Option<usize>| {
+            let listed = self.places.get(&id);
+            let folder = listed.map_or(home, |l| &l.folder);
+            let home = listed.map_or(home, |l| &l.home);
             let tab = self.pane_of(&id).map(|(tab, _)| tab);
             let failed = self.endings.has_failed(&id);
             let ended = failed || ended(&id);
-            if (ended && tab.is_none() && !failed) || all.iter().any(|t| t.id == id) {
+            let gone = (ended && tab.is_none() && !failed) || self.closings.has(&id);
+            if gone || all.iter().any(|t| t.id == id) {
                 return;
             }
             let seen = self.agents.of(id.as_str()).filter(|_| !ended);
-            let own_name = || folder.file_name().map(|n| n.to_string_lossy().into_owned());
+            let own_name = || home.file_name().map(|n| n.to_string_lossy().into_owned());
             let place = workspace.map(|w| self.workspace_name(w));
             let name = self.agent_names.get(&id).map_or(alias, String::as_str);
             all.push(Terminal {
@@ -279,6 +331,8 @@ impl App {
                 agent: seen.map(|s| s.agent.clone()),
                 children: seen.map(|s| s.children.clone()).unwrap_or_default(),
                 folder: folder.clone(),
+                home: home.clone(),
+                depth: 0,
                 workspace,
                 place: place.or_else(own_name).unwrap_or_default(),
                 tab,
@@ -293,7 +347,9 @@ impl App {
         }
         for agent in self.agents.agents() {
             if let Ok(id) = SessionId::parse(&agent.session) {
-                let place = keys.iter().position(|k| *k == agent.workspace);
+                let home = self.places.get(&id).map(|l| workspace_key(&l.home));
+                let home = home.as_ref().unwrap_or(&agent.workspace);
+                let place = keys.iter().position(|k| k == home);
                 add(id, &agent.alias, &agent.folder, place);
             }
         }
@@ -317,7 +373,13 @@ impl App {
             let tab = t.tab.unwrap_or(usize::MAX);
             (place, tab, t.alias.clone(), t.id.to_string())
         });
-        all
+        below_starters(all, |id| self.places.get(id)?.starter.clone())
+    }
+
+    /// The folder a session runs in: that is what a share reaches, wherever it is listed.
+    pub(super) fn folder_of(&self, id: &SessionId) -> PathBuf {
+        let listed = self.places.get(id).map(|l| &l.folder);
+        listed.unwrap_or(&self.workspace).clone()
     }
 
     /// The terminal with the keyboard.
@@ -478,11 +540,22 @@ impl App {
             0 => String::new(),
             n => format!(" +{n}"),
         };
-        let room = room.saturating_sub(4 + width(shared) + width(&more));
+        let below = match terminal.depth.min(DEEPEST) {
+            0 => String::new(),
+            depth => format!("{}└ ", "  ".repeat(depth - 1)),
+        };
+        let room = room.saturating_sub(4 + width(shared) + width(&more) + width(&below));
         let name = width(&terminal.name);
+        let elsewhere = match workspace_key(&terminal.folder) == workspace_key(&terminal.home) {
+            true => None,
+            false => terminal.folder.file_name(),
+        };
+        // Where it runs matters more than its tool, which its name often says.
+        let aside = elsewhere.map(|n| n.to_string_lossy().into_owned());
+        let aside = aside.or_else(|| terminal.agent.clone());
         let state = terminal.mark.map(Mark::short);
         let state = state.or(terminal.ended.then_some("tui.short.ended"));
-        let (aside, style) = match (state, &terminal.agent) {
+        let (aside, style) = match (state, &aside) {
             (Some(key), _) => {
                 let word = self.texts.get(key);
                 // The name comes before the word, which has a sign to stand for it.
@@ -498,7 +571,7 @@ impl App {
             }
             (None, Some(tool)) => {
                 let left = room.saturating_sub(name + 2);
-                let wide = room + 5 + width(shared) + width(&more) >= WIDE;
+                let wide = room + 5 + width(shared) + width(&more) + width(&below) >= WIDE;
                 let tool = match wide && left >= TOOL_LEAST {
                     true => clip(tool, left),
                     false => String::new(),
@@ -520,6 +593,7 @@ impl App {
         };
         let line = Line::from(vec![
             if here { "  › " } else { "    " }.into(),
+            Span::styled(below, self.theme.muted()),
             Span::styled(name, name_style),
             Span::styled(shared, self.theme.shared()),
             Span::styled(more, self.theme.muted()),
@@ -631,12 +705,12 @@ impl App {
             self.notice = Some(Notice::Text(self.texts.get("tui.status.gone")));
             return;
         };
-        if self.show_here(id, effects) || self.is_open(&terminal.folder) {
+        if self.show_here(id, effects) || self.is_open(&terminal.home) {
             return;
         }
         self.going_to = Some(id.clone());
         effects.push(Effect::OpenWorkspace {
-            path: terminal.folder,
+            path: terminal.home,
         });
     }
 
@@ -702,7 +776,11 @@ impl App {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use crate::tui::testing::rows;
     use crate::tui::testing::sid;
+    use crate::tui::watch::Sample;
+    use std::path::Path;
+    use weavr_types::Layout;
 
     fn node(index: usize, work: usize, agent: bool, marked: bool, pinned: bool) -> Node {
         Node {
@@ -951,5 +1029,59 @@ mod tests {
         let labels: Vec<&str> = panel.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["· api", "· web", "· old"]);
         assert!(panel.items[0].marked);
+    }
+
+    #[test]
+    fn a_helper_stands_below_its_starter_and_says_where_it_runs() {
+        let mut app = app();
+        let api = PathBuf::from("C:/code/shop-api");
+        let listed = |starter: char, folder: &str| Listed {
+            starter: Some(sid(starter)),
+            home: api.clone(),
+            folder: folder.into(),
+        };
+        // `f` was started from `a` in another folder, `1` from `f`; `d` from one that is
+        // gone.
+        app.add_session(sid('f'), "review".into(), 80, 24);
+        app.add_session(sid('1'), "tests".into(), 80, 24);
+        app.places.insert(sid('f'), listed('a', "C:/code/docs"));
+        app.places.insert(sid('1'), listed('f', "C:/code/shop-api"));
+        app.places.insert(sid('d'), listed('9', "C:/code/shop-web"));
+        app.agents.observe(vec![Sample {
+            session: sid('f').to_string(),
+            workspace: workspace_key(Path::new("C:/code/docs")),
+            folder: "C:/code/docs".into(),
+            alias: "review".into(),
+            agent: "Codex".into(),
+            ..Sample::default()
+        }]);
+        let all = app.terminals();
+        let names: Vec<_> = all.iter().map(|t| (t.name.as_str(), t.depth)).collect();
+        assert_eq!(
+            names[..4],
+            [("api", 0), ("review", 1), ("tests", 2), ("web", 0)]
+        );
+        let shown = rows(&app, (120, 30));
+        let row = |name: &str| {
+            let found = shown.iter().find(|r| r.contains(name));
+            let row: String = found.unwrap().chars().take(usize::from(WIDE)).collect();
+            row
+        };
+        assert!(row("review").contains("    └ review"), "{shown:#?}");
+        assert!(
+            row("review")
+                .trim_end_matches('│')
+                .trim_end()
+                .ends_with("docs")
+        );
+        assert!(row("tests").contains("      └ tests"), "{shown:#?}");
+        // What a share of the terminal offers beside it is its own folder.
+        assert_eq!(app.folder_of(&sid('f')), PathBuf::from("C:/code/docs"));
+        // From elsewhere the workspace that lists it is opened, not its folder.
+        app.switch("C:/code/shop-web".into(), Layout::new(None));
+        app.elsewhere = vec![elsewhere('f', "review", "C:/code/shop-api")];
+        let mut effects = Vec::new();
+        app.go_to(&sid('f'), &mut effects);
+        assert_eq!(effects, [Effect::OpenWorkspace { path: api }]);
     }
 }

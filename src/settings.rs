@@ -31,6 +31,12 @@ pub struct Settings {
     /// them was put away.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_continued: Vec<String>,
+    /// What stopped with the service stays stopped until somebody starts it (`adapter-13`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stay_stopped: bool,
+    /// Closing asks also when nothing would be lost (`session-10`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ask_before_closing: bool,
     /// Agents without the Weavr skill are not offered it (`adapter-12`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_skill_offer: bool,
@@ -77,6 +83,8 @@ mod tests {
             no_column: true,
             f1_to_programs: true,
             not_continued: vec!["ses_1".into()],
+            stay_stopped: true,
+            ask_before_closing: true,
             no_skill_offer: true,
             welcomed: true,
         };

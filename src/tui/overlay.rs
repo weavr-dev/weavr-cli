@@ -235,8 +235,16 @@ pub enum Action {
     /// Pastes this text, which has line breaks; asked before.
     PasteLines(SessionId, Pasted),
     /// Asks before ending the tab's sessions; then ends these and closes the tab.
-    AskTerminateTab(usize),
-    TerminateTab(usize, Vec<SessionId>),
+    /// Ends these programs and closes what they are in.
+    EndAndClose(super::closing::Closing, Vec<SessionId>),
+    /// Closes it; its programs go on.
+    ToBackground(super::closing::Closing),
+    /// Undoes the last closing.
+    TakeBackClosed,
+    ToggleAskClosing,
+    ToggleGoingOn,
+    /// The service ends and starts again, in the version that is installed now.
+    RestartWeavr,
     SplitSide(PaneId),
     SplitStacked(PaneId),
     ClosePane(PaneId),

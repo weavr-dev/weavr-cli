@@ -154,6 +154,8 @@ mod tests {
             args: Vec::new(),
             continues: None,
             left: false,
+            started_by: None,
+            home: None,
             unplaced: false,
         }
     }

@@ -812,7 +812,7 @@ mod tests {
         };
         let rule = menu.items.iter().position(|i| i.rule).unwrap();
         assert_eq!(menu.items[rule].action, Action::ClosePane(pane));
-        assert_eq!(menu.items.len(), rule + 2);
+        assert_eq!(menu.items.len(), rule + 3);
         let shown = menu.rects(whole((80, 24)));
         assert_eq!(shown.rules.len(), 1);
         let (above, below) = (shown.items[rule - 1].0.y, shown.items[rule].0.y);

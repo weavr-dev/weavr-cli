@@ -76,6 +76,8 @@ fn keeps_page(action: &Action) -> bool {
             | Action::ToggleMessages
             | Action::ToggleF1
             | Action::ToggleSkillOffer
+            | Action::ToggleGoingOn
+            | Action::ToggleAskClosing
             | Action::Update(_)
             | Action::Do(TuiCommand::Column)
             | Action::Choose(_)
@@ -753,6 +755,8 @@ mod tests {
             ("F1 opens the command list", "on", "off"),
             ("Sound", "on", "off"),
             ("Messages on screen", "on", "off"),
+            ("Go on after a restart", "on", "off"),
+            ("Always ask before closing", "off", "on"),
             ("Offer the Weavr skill", "on", "off"),
         ] {
             app.on_keys(b"\x1b[B", AREA);

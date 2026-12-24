@@ -1,7 +1,7 @@
 //! Control messages between surfaces and the local service (K-4).
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use weavr_types::{
@@ -32,7 +32,10 @@ pub const PROTOCOL: u32 = 1;
 /// 5: [`Request::OrderWorkspaces`]; the place of a workspace in a [`WorkspaceView`].
 ///
 /// 7: [`Request::Work`]; ids of background work in a [`StageView`].
-pub const CONTRACT: u32 = 7;
+///
+/// 8: `go_on` in [`Request::OpenWorkspace`]; [`Request::GoingOn`]; the starter and the home of a
+/// session in a [`SessionView`]; `app_available` in an [`UpdateView`].
+pub const CONTRACT: u32 = 8;
 
 /// Written by the running service to `daemon.json`; readable only by its user (K-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +132,15 @@ pub enum Request {
         /// emptied, here and in the stored layout.
         #[serde(default)]
         ended: bool,
+        /// With `ended`: what stopped with the service and can surely go on is started again
+        /// first, in its pane, except the sessions named here. `None`: nothing starts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        go_on: Option<Vec<String>>,
+    },
+    /// In which of these running sessions something goes on that closing them would end; of all
+    /// when none is named. [`Response::GoingOn`]. What cannot be told goes on.
+    GoingOn {
+        sessions: Vec<String>,
     },
     /// Starts what ran in a session that ended once more, in a session of its own with the same
     /// name and folder. [`Response::Session`], or the code `nothing_to_continue`, or
@@ -495,6 +507,45 @@ pub struct SessionView {
     /// It did not end by itself: the service ended, or the computer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left: bool,
+    /// The id of the session from inside which it was started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
+    /// The folder of the workspace that lists it, where that is not `workspace`. It says where a
+    /// surface shows it, and nothing about who may reach it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
+}
+
+impl SessionView {
+    /// The folder of the workspace that lists it.
+    pub fn listed_in(&self) -> &Path {
+        self.home.as_deref().unwrap_or(&self.workspace)
+    }
+}
+
+/// A session that was to go on by itself: `new` took its place, or why it could not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WentOn {
+    pub old: String,
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// A running session in which something goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoingOnView {
+    pub session_id: String,
+    pub alias: String,
+    /// The agent or the program, for people; empty when it cannot be told.
+    pub what: String,
+    /// What the agent does, when one is in it and its screen says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<weavr_types::Stage>,
+    /// There is an agent in it.
+    pub agent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +583,12 @@ pub enum Response {
         /// Tells this layout from every other one. 0: from a service before it.
         #[serde(default)]
         revision: u64,
+        /// What was started again for `go_on`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        went_on: Vec<WentOn>,
+    },
+    GoingOn {
+        sessions: Vec<GoingOnView>,
     },
     Workspaces {
         workspaces: Vec<WorkspaceView>,
@@ -705,6 +762,9 @@ pub struct UpdateView {
     pub checked_at_ms: i64,
     /// Why the last look or installation came to nothing: a code.
     pub problem: Option<String>,
+    /// A newer build of the desktop app that could be installed; only known after a look.
+    #[serde(default)]
+    pub app_available: Option<String>,
     /// The build of the desktop app that this request installed.
     #[serde(default)]
     pub app: Option<String>,

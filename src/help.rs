@@ -7,6 +7,7 @@
 //! end until the catalog has the text.
 
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::num::ParseIntError;
 use std::process::ExitCode;
 
@@ -60,6 +61,11 @@ pub(crate) fn command(m: &Messages) -> clap::Command {
 /// Reads a command line. When there is nothing to run, the help or what is wrong was printed.
 pub(crate) fn read(args: Vec<OsString>, m: &Messages) -> Result<Cli, ExitCode> {
     let mut cmd = command(m);
+    if asks_for_the_build(&args) {
+        // Nobody may be reading any more here either.
+        _ = writeln!(std::io::stdout(), "weavr {}", weavr_client::BUILD);
+        return Err(ExitCode::SUCCESS);
+    }
     let read = cmd
         .try_get_matches_from_mut(&args)
         .and_then(|mut found| Cli::from_arg_matches_mut(&mut found));
@@ -73,6 +79,13 @@ pub(crate) fn read(args: Vec<OsString>, m: &Messages) -> Result<Cli, ExitCode> {
         }
         u8::try_from(e.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
     })
+}
+
+/// `weavr --version --verbose`: what a program is told, for a report.
+fn asks_for_the_build(args: &[OsString]) -> bool {
+    let mut words: Vec<_> = args.iter().skip(1).filter_map(|a| a.to_str()).collect();
+    words.sort_unstable_by_key(|w| *w == "--verbose");
+    args.len() == 3 && matches!(words[..], ["--version" | "-V", "--verbose"])
 }
 
 /// `path` are the words that lead to `cmd`, without `weavr`.
@@ -530,7 +543,21 @@ Seçenekler:
             assert_eq!(shown("weavr help team invite"), page);
             assert_eq!(shown("weavr team help invite"), page);
             assert_eq!(shown("weavr help"), shown("weavr --help"));
-            assert!(shown("weavr --version").starts_with("weavr 0."));
+            assert!(shown("weavr --version").starts_with("weavr 1."));
+        }
+    }
+
+    #[test]
+    fn the_commit_is_shown_to_whoever_asks_for_it() {
+        for line in ["weavr --version --verbose", "weavr --verbose -V"] {
+            assert!(asks_for_the_build(&args(line)), "{line}");
+        }
+        for line in [
+            "weavr --version",
+            "weavr --verbose",
+            "weavr ask --version --verbose",
+        ] {
+            assert!(!asks_for_the_build(&args(line)), "{line}");
         }
     }
 

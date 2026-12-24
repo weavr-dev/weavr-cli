@@ -90,11 +90,12 @@ fn as_json(view: &UpdateView) -> serde_json::Value {
         "checked_at": checked,
         "problem": view.problem,
         "app": view.app,
+        "app_available": view.app_available,
     })
 }
 
 fn said(m: &Messages, ask: Ask, view: &UpdateView) -> String {
-    let with = |key: &str, build: &str| m.fmt(key, &[("build", build)]);
+    let with = |key: &str, build: &str| m.fmt(key, &[("build", weavr_client::number(build))]);
     let ours = match (ask, &view.available, &view.installed) {
         (Ask::Automatic(true), ..) => m.get("update.on"),
         (Ask::Automatic(false), ..) => m.get("update.off"),
@@ -102,9 +103,10 @@ fn said(m: &Messages, ask: Ask, view: &UpdateView) -> String {
         (_, None, Some(build)) => with("update.installed", build),
         (_, None, None) => with("update.current", &view.running),
     };
-    match &view.app {
-        Some(build) => format!("{ours}\n{}", with("update.app", build)),
-        None => ours,
+    match (&view.app, &view.app_available) {
+        (Some(build), _) => format!("{ours}\n{}", with("update.app", build)),
+        (None, Some(build)) => format!("{ours}\n{}", with("update.app_available", build)),
+        (None, None) => ours,
     }
 }
 
@@ -139,26 +141,26 @@ mod tests {
     fn what_was_found_is_said_first() {
         let m = Messages::for_language("en");
         let view = |available: Option<&str>, installed: Option<&str>| UpdateView {
-            running: "0.1.0+aaaaaaa".into(),
+            running: "1.0.1+aaaaaaa".into(),
             available: available.map(Into::into),
             installed: installed.map(Into::into),
             ..UpdateView::default()
         };
-        let now = said(&m, Ask::Now, &view(None, Some("0.1.0+bbbbbbb")));
-        assert!(now.contains("0.1.0+bbbbbbb is installed"), "{now}");
+        let now = said(&m, Ask::Now, &view(None, Some("1.0.2+bbbbbbb")));
+        assert!(now.contains("Weavr 1.0.2 is installed"), "{now}");
         let look = said(
             &m,
             Ask::Look,
-            &view(Some("0.1.0+ccccccc"), Some("0.1.0+bbbbbbb")),
+            &view(Some("1.0.3+ccccccc"), Some("1.0.2+bbbbbbb")),
         );
-        assert!(look.contains("0.1.0+ccccccc") && look.contains("weavr update"));
+        assert!(look.contains("Weavr: 1.0.3.") && look.contains("weavr update"));
         let mut app = view(None, None);
-        app.app = Some("0.1.0+ddddddd".into());
+        app.app = Some("1.0.4+ddddddd".into());
         let both = said(&m, Ask::Now, &app);
         assert!(
-            both.contains("0.1.0+aaaaaaa") && both.contains("app") && both.contains("+ddddddd")
+            both.contains("(1.0.1)") && both.contains("app 1.0.4 is") && !both.contains("ddddddd")
         );
         let same = said(&m, Ask::Look, &view(None, None));
-        assert!(same.contains("up to date (0.1.0+aaaaaaa)"), "{same}");
+        assert!(same.contains("up to date (1.0.1)"), "{same}");
     }
 }
