@@ -8,6 +8,7 @@ use weavr_types::{PaneId, SessionId, workspace_key};
 
 use super::{App, folder_name};
 use crate::ipc::ShareWhat;
+use crate::tui::closing::Closing;
 use crate::tui::keys::TuiCommand;
 use crate::tui::overlay::{Action, Item, Overlay, Panel};
 
@@ -42,7 +43,7 @@ impl App {
             items.push(self.item("tui.menu.describe", Action::DescribeSession(id.clone())));
         }
         if let Some(id) = &session {
-            items.push(self.share_item(Some(id), &self.workspace));
+            items.push(self.share_item(Some(id), &self.folder_of(id)));
             items.extend(self.stop_sharing(self.shares.of_session(id.as_str())));
         }
         if self.session_in(pane).is_some() {
@@ -55,6 +56,10 @@ impl App {
             None => "tui.menu.close_ended",
         };
         items.push(self.item(close_text, close).apart());
+        if session.is_some() {
+            let away = Action::ToBackground(Closing::Pane(pane));
+            items.push(self.item("tui.menu.background", away));
+        }
         if self.ended_in(pane).is_some() {
             items.extend(self.close_ended_item());
         }
@@ -114,20 +119,21 @@ impl App {
         let focus = self.layout.tabs.get(index).map(|t| t.focus);
         let session = focus.and_then(|pane| self.session_in(pane)).cloned();
         if let Some(id) = session.filter(|id| self.running(id).is_some()) {
-            items.push(self.share_item(Some(&id), &self.workspace));
+            items.push(self.share_item(Some(&id), &self.folder_of(&id)));
             items.extend(self.stop_sharing(self.shares.of_session(id.as_str())));
         }
         items.push(
             self.item("tui.menu.close_tab", Action::CloseTab(index))
                 .apart(),
         );
-        if !self.running_in_tab(index).is_empty() {
-            items.push(self.item("tui.menu.terminate_tab", Action::AskTerminateTab(index)));
+        let tab = self.tab_closing(index);
+        if let Some(tab) = tab.filter(|_| !self.running_in_tab(index).is_empty()) {
+            items.push(self.item("tui.menu.background", Action::ToBackground(tab)));
         }
         App::menu(at, self.tab_label(index), items)
     }
 
-    pub(super) fn running_in_tab(&self, index: usize) -> Vec<SessionId> {
+    pub(in crate::tui) fn running_in_tab(&self, index: usize) -> Vec<SessionId> {
         let mut shown = Vec::new();
         if let Some(tab) = self.layout.tabs.get(index) {
             shown.extend(tab.root.sessions());
@@ -169,7 +175,7 @@ impl App {
             self.item("tui.menu.rename_session", Action::RenameSession(id.clone())),
             self.item("tui.menu.describe", Action::DescribeSession(id.clone())),
         ];
-        items.push(self.share_item(Some(&id), &self.workspace));
+        items.push(self.share_item(Some(&id), &self.folder_of(&id)));
         items.extend(self.stop_sharing(self.shares.of_session(id.as_str())));
         let terminate = Action::AskTerminate(id);
         items.push(self.item("tui.menu.terminate", terminate).apart());

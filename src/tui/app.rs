@@ -108,6 +108,17 @@ pub enum Effect {
     Terminate {
         session: SessionId,
     },
+    /// Ask in which of these sessions something goes on; in all when there is none.
+    WhatGoesOn {
+        sessions: Vec<SessionId>,
+        why: super::closing::Purpose,
+    },
+    /// End those in which nothing goes on.
+    EndIdle {
+        sessions: Vec<SessionId>,
+    },
+    /// Leave, and start the service again.
+    Restart,
     Resize {
         session: SessionId,
         cols: u16,
@@ -359,6 +370,14 @@ pub struct App {
     pub team_shares: Vec<TeamShare>,
     /// What runs in other workspaces.
     pub elsewhere: Vec<Elsewhere>,
+    /// What was closed and can still be taken back.
+    pub closings: super::closing::Closings,
+    /// To be done with the next turn of the loop.
+    pub soon: Vec<Effect>,
+    /// Weavr starts again when the interface is left.
+    pub restarting: bool,
+    /// Where each session is listed, and where it runs.
+    pub places: HashMap<SessionId, super::tree::Listed>,
     /// Panes opened for a terminal that has not started yet.
     pub(super) made: Vec<PaneId>,
     pub(super) alone: Alone,
@@ -495,6 +514,10 @@ impl App {
             share: None,
             team_shares: Vec::new(),
             elsewhere: Vec::new(),
+            closings: Default::default(),
+            soon: Vec::new(),
+            restarting: false,
+            places: HashMap::new(),
             made: Vec::new(),
             toasts: Toasts::default(),
             alone: Alone::default(),
@@ -562,6 +585,7 @@ impl App {
     /// Shows another workspace. Its sessions are added by the caller; those of the old one
     /// keep running, only their views are gone.
     pub fn switch(&mut self, workspace: PathBuf, layout: Layout) {
+        self.closings.leave();
         self.workspace = workspace;
         self.layout = layout;
         self.sessions.clear();
@@ -920,7 +944,11 @@ impl App {
             a.0.cmp(b.0)
                 .then_with(|| a.1.to_string().cmp(&b.1.to_string()))
         });
-        hidden.into_iter().map(|(_, id)| id.clone()).collect()
+        let hidden = hidden.into_iter().map(|(_, id)| id);
+        hidden
+            .filter(|id| !self.closings.has(id))
+            .cloned()
+            .collect()
     }
 
     /// Shows a running session that no pane shows in a tab of its own and focuses it.

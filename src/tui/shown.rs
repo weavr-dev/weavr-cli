@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn moving_splitting_and_closing_end_it() {
-        for keys in [&b"\x02\x1b[D"[..], b"\x02x", b"\x02%"] {
+        for keys in [&b"\x02\x1b[D"[..], b"\x02B", b"\x02%"] {
             let mut app = app();
             app.on_keys(b"\x02z", AREA);
             assert_eq!(app.shown_panes(AREA).len(), 1);

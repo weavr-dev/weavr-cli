@@ -4,6 +4,7 @@ use ratatui::layout::Rect;
 use weavr_types::{Direction, SessionId};
 
 use super::{App, ESCAPE_WAIT, Effect, GROW_STEP, Notice, PASTE_WAIT, model_rect};
+use crate::tui::closing::Closing;
 use crate::tui::keys::{KeyInput, TuiCommand};
 use crate::tui::launch::{What, Where};
 use crate::tui::overlay::{self, Action, Overlay, Page};
@@ -301,14 +302,15 @@ impl App {
             }
             TuiCommand::ClosePane => {
                 if let Some(pane) = focus {
-                    let goes_on = self.running_session_in_focus();
-                    self.layout.close(pane);
-                    if let Some(id) = goes_on {
-                        self.say_goes_on(id);
-                    }
-                    effects.push(Effect::SaveLayout);
+                    self.close(Closing::Pane(pane), effects);
                 }
             }
+            TuiCommand::Background => {
+                if let Some(pane) = focus {
+                    self.leave_running(Closing::Pane(pane), effects);
+                }
+            }
+            TuiCommand::TakeBack => self.take_back(effects),
             TuiCommand::TerminatePane => {
                 if let Some(id) = self.running_session_in_focus() {
                     self.act(Action::AskTerminate(id), area, effects);

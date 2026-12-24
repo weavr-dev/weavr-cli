@@ -39,6 +39,8 @@ pub(super) enum Opens {
     Question(String),
     /// A question that could not be sent.
     Unsent(u64),
+    /// What was closed a moment ago: it comes back.
+    Closed,
     /// All of a text that the message may have no room for.
     Text(String),
     /// Terminals that got a tab behind, with their names; the first one is shown.
@@ -249,9 +251,28 @@ impl App {
 
     /// The program of a pane that was closed goes on: says so, and a click brings it back.
     pub(super) fn say_goes_on(&mut self, id: SessionId) {
-        let name = self.name_of(&id).unwrap_or_default();
+        let name = self.name_of(&id).unwrap_or_default().to_owned();
+        self.say_still_runs(id, &name);
+    }
+
+    pub(super) fn say_still_runs(&mut self, id: SessionId, name: &str) {
         let text = self.texts.fmt("tui.toast.goes_on", &[("name", name)]);
         self.say_for(Some(id), text, STAYS);
+    }
+
+    /// Something was closed, and a click undoes it as long as that is possible: one message,
+    /// about the last one.
+    pub(super) fn say_to_take_back(&mut self, text: String, left: Duration) {
+        self.forget_closed_toast();
+        self.say_for(None, text, left);
+        if let Some(toast) = self.toasts.list.first_mut().filter(|t| t.about.is_none()) {
+            toast.opens = Some(Opens::Closed);
+        }
+    }
+
+    pub(super) fn forget_closed_toast(&mut self) {
+        let list = &mut self.toasts.list;
+        list.retain(|t| !matches!(t.opens, Some(Opens::Closed)));
     }
 
     /// Lets time pass for the messages that can be seen.
@@ -352,6 +373,7 @@ impl App {
             (Some(Opens::Question(id)), _) => self.read_question(Some(&id)),
             (Some(Opens::Unsent(key)), _) => self.open_unsent(key),
             (Some(Opens::Text(text)), _) => self.show_text(text),
+            (Some(Opens::Closed), _) => self.take_back(effects),
             (Some(Opens::New(mut new)), _) => {
                 let (id, _) = new.remove(0);
                 self.go_to(&id, effects);
@@ -766,7 +788,7 @@ mod tests {
     #[test]
     fn a_closed_panes_program_is_brought_back_with_a_click() {
         let mut app = app();
-        app.on_keys(b"\x02x", AREA);
+        app.on_keys(b"\x02B", AREA);
         assert_eq!(texts(&app), ["api keeps running"]);
         assert!(app.pane_of(&sid('a')).is_none());
         press(&mut app, "api keeps", Instant::now() + SETTLE);

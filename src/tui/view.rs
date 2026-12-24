@@ -772,7 +772,7 @@ mod tests {
         let pane = app.focused_pane().unwrap();
         let other = app.layout.split(pane, SplitDir::SideBySide).unwrap();
         app.layout.tabs[0].focus = pane;
-        app.on_keys(b"\x02x", WHOLE);
+        app.on_keys(b"\x02B", WHOLE);
         assert_eq!(app.focused_pane(), Some(other));
         let text = screen_text(&app);
         let sidebar: Vec<String> = text.lines().map(|l| l.chars().take(21).collect()).collect();

@@ -262,6 +262,12 @@ impl App {
             effects.push(Effect::Copy { text });
             return;
         }
+        if button == MouseButton::Middle
+            && let Some(Target::Tab(index)) = self.target_at(area, col, row)
+        {
+            self.act(Action::CloseTab(index), area, effects);
+            return;
+        }
         if button == MouseButton::Right && self.open_menu(area, col, row) {
             self.selection = None;
             self.notice = None;

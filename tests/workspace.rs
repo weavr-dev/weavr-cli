@@ -37,6 +37,7 @@ async fn open(conn: &mut Connection, path: &std::path::Path) -> (Layout, Vec<Str
             rows: 24,
             empty: false,
             ended: false,
+            go_on: None,
         })
         .await
         .unwrap()
@@ -141,6 +142,7 @@ fn a_new_folder_can_be_opened_without_a_shell() {
             rows: 24,
             empty,
             ended: false,
+            go_on: None,
         };
         // Once it is stored, the choice of the first time does not come up again.
         for empty in [true, false] {
@@ -228,6 +230,7 @@ async fn open_empty(conn: &mut Connection, path: &std::path::Path) -> (Layout, u
         rows: 24,
         empty: true,
         ended: false,
+        go_on: None,
     };
     match conn.call(open).await.unwrap() {
         Response::Workspace {
@@ -251,6 +254,7 @@ fn ended_sessions_stay_in_their_panes_when_asked_for() {
             rows: 24,
             empty: false,
             ended,
+            go_on: None,
         };
         let opened = |reply| match reply {
             Response::Workspace {

@@ -659,6 +659,18 @@ impl App {
                 Action::ToggleSound,
             ),
             (
+                "tui.going_on",
+                !self.settings.stay_stopped,
+                "going_on",
+                Action::ToggleGoingOn,
+            ),
+            (
+                "tui.ask_closing",
+                self.settings.ask_before_closing,
+                "ask_closing",
+                Action::ToggleAskClosing,
+            ),
+            (
                 "tui.skill_offer",
                 !self.settings.no_skill_offer,
                 "skill_offer",
@@ -847,14 +859,14 @@ mod tests {
             ("color", "Colours"),
             ("colours", "Colours"),
             ("dark", "Colours: Weavr"),
-            ("update", "Look for a new version…"),
-            ("upgrade", "Look for a new version…"),
-            ("version", "Look for a new version…"),
+            ("update", "Check for updates…"),
+            ("upgrade", "Check for updates…"),
+            ("version", "Check for updates…"),
             ("ask", "Team shares"),
             ("clear", "New tab with a shell"),
             ("quit", "Leave Weavr (everything keeps running)"),
             ("exit", "Leave Weavr (everything keeps running)"),
-            ("close", "Close the pane (its terminal keeps running)"),
+            ("close", "Close the pane"),
             ("kill", "End the program in this terminal…"),
             ("terminate", "End the program in this terminal…"),
             ("stop", "End the program in this terminal…"),
@@ -887,12 +899,12 @@ mod tests {
             ("tema", "Renkler"),
             ("renk", "Renkler"),
             ("koyu", "Renkler: Weavr"),
-            ("güncelle", "Yeni sürüm ara…"),
-            ("sürüm", "Yeni sürüm ara…"),
+            ("güncelle", "Güncellemeleri denetle…"),
+            ("sürüm", "Güncellemeleri denetle…"),
             ("sor", "Ekip paylaşımları"),
             ("temizle", "Kabukla yeni sekme"),
             ("çık", "Weavr'dan çık (her şey çalışmaya devam eder)"),
-            ("kapat", "Paneli kapat (terminali çalışmaya devam eder)"),
+            ("kapat", "Paneli kapat"),
             ("durdur", "Bu terminaldeki programı bitir…"),
             ("sonlandır", "Bu terminaldeki programı bitir…"),
             ("bitir", "Bu terminaldeki programı bitir…"),
@@ -1060,6 +1072,8 @@ mod tests {
                     | Action::ToggleMessages
                     | Action::ToggleF1
                     | Action::ToggleSkillOffer
+                    | Action::ToggleGoingOn
+                    | Action::ToggleAskClosing
                     | Action::Paste(_)
                     | Action::MouseHelp
                     | Action::FontHelp

@@ -151,6 +151,19 @@ impl App {
                 !self.settings.no_messages,
                 Action::ToggleMessages,
             ),
+            heading("terminals"),
+            self.on_or_off(
+                "tui.going_on",
+                "going_on",
+                !self.settings.stay_stopped,
+                Action::ToggleGoingOn,
+            ),
+            self.on_or_off(
+                "tui.ask_closing",
+                "ask_closing",
+                self.settings.ask_before_closing,
+                Action::ToggleAskClosing,
+            ),
             heading("agents"),
             self.on_or_off(
                 "tui.skill_offer",

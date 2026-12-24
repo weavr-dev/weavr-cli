@@ -185,7 +185,10 @@ impl App {
         // Its program may have ended meanwhile.
         let open = here.is_some() && self.begun.line == here || self.begun.rest;
         let synced = self.synced;
+        let mut closings = std::mem::take(&mut self.closings);
+        closings.forget_places();
         self.switch(self.workspace.clone(), layout);
+        self.closings = closings;
         // The workspace is not being opened: what comes now is new.
         self.synced = synced;
         let Some(here) = here else {

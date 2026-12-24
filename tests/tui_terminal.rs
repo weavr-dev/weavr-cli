@@ -312,6 +312,74 @@ fn pasted_lines_are_asked_about_in_a_real_terminal() {
     assert!(!view.marks_pastes(), "and told when it is over");
 }
 
+/// How many of the home's sessions run.
+fn running(home: &TestHome) -> usize {
+    let sessions = home.sessions_json();
+    sessions.iter().filter(|s| s["state"] == "running").count()
+}
+
+/// `session-10` AC-3: what nobody misses goes with its tab, after a moment to take it back.
+#[test]
+fn an_idle_shell_ends_with_its_pane_unless_it_is_taken_back() {
+    let home = TestHome::new();
+    let work = home.path().join("kapat");
+    std::fs::create_dir_all(&work).unwrap();
+    let view = open_in_terminal(&home, &work);
+    let count = || listed(&view.screen_text());
+    assert!(wait_until(Duration::from_secs(20), || count() == 1));
+    view.write_input(b"\x02%").unwrap();
+    assert!(wait_until(Duration::from_secs(20), || count() == 2));
+    std::thread::sleep(Duration::from_secs(2));
+    view.write_input(b"\x02x").unwrap();
+    sees(&view, "closed. Click to undo");
+    assert!(wait_until(Duration::from_secs(5), || count() == 1));
+    view.write_input(b"\x02u").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || count() == 2));
+    // Longer than it could have been taken back.
+    std::thread::sleep(Duration::from_secs(9));
+    assert_eq!(running(&home), 2, "taken back, it does not end");
+
+    view.write_input(b"\x02x").unwrap();
+    sees(&view, "closed. Click to undo");
+    assert_eq!(running(&home), 2, "not yet");
+    let ended = wait_until(Duration::from_secs(20), || running(&home) == 1);
+    assert!(ended, "{}", view.screen_text());
+    leave(&view);
+}
+
+/// `session-10` AC-4, and `adapter-13` AC-1 on the screen: what works is asked about, and what
+/// stops with the service goes on when its workspace is opened.
+#[test]
+fn a_busy_shell_asks_first_and_goes_on_after_the_service_stopped() {
+    let home = TestHome::new();
+    let work = home.path().join("sur");
+    std::fs::create_dir_all(&work).unwrap();
+    let view = open_in_terminal(&home, &work);
+    let count = || listed(&view.screen_text());
+    assert!(wait_until(Duration::from_secs(20), || count() == 1));
+    std::thread::sleep(Duration::from_secs(1));
+    view.write_input(b"ping -n 60 127.0.0.1\r").unwrap();
+    sees(&view, "TTL");
+    view.write_input(b"\x02x").unwrap();
+    sees(&view, "ping is running.");
+    view.write_input(b"\x1b").unwrap();
+    let asked = || view.screen_text().contains("ping is running.");
+    assert!(wait_until(Duration::from_secs(5), || !asked()));
+    assert_eq!(running(&home), 1, "cancelled");
+    leave(&view);
+
+    let pid = home.daemon_pid();
+    let ended = std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
+    assert!(ended.unwrap().status.success());
+    assert!(wait_until(Duration::from_secs(10), || !process_alive(pid)));
+    let again = open_in_terminal(&home, &work);
+    sees(&again, "went on where it was");
+    assert_eq!(running(&home), 1);
+    leave(&again);
+}
+
 #[test]
 fn a_closed_pane_can_be_brought_back_from_the_sidebar() {
     let home = TestHome::new();
@@ -330,7 +398,7 @@ fn a_closed_pane_can_be_brought_back_from_the_sidebar() {
         .matches("arka-plan-oturumu")
         .count()
         >= 2));
-    view.write_input(b"\x02x").unwrap();
+    view.write_input(b"\x02B").unwrap();
     assert!(
         wait_until(Duration::from_secs(10), || !screen()
             .contains("arka-plan-oturumu")
@@ -1378,11 +1446,19 @@ fn a_program_that_ended_before_the_interface_was_opened_has_a_tab() {
     assert!(view.wait_exit(Duration::from_secs(10)).is_some());
 }
 
+/// A home whose person wants that nothing goes on by itself.
+fn home_where_all_stays_stopped() -> TestHome {
+    let home = TestHome::new();
+    let settings = r#"{"welcomed":true,"stay_stopped":true}"#;
+    std::fs::write(home.path().join("settings.json"), settings).unwrap();
+    home
+}
+
 /// After the service was stopped, as with every restart of the computer, each tab still says
 /// what was there and starts it again: a program with its arguments in its folder, or a shell.
 #[test]
 fn after_the_service_stopped_every_tab_keeps_its_name_and_starts_again() {
-    let home = TestHome::new();
+    let home = home_where_all_stays_stopped();
     let work = home.path().join("shop-api");
     std::fs::create_dir_all(&work).unwrap();
     let folder = work.display().to_string();
@@ -1508,7 +1584,7 @@ fn a_program_that_ended_keeps_its_last_screen_and_starts_again() {
 #[test]
 fn a_last_screen_that_went_with_the_service_is_told_as_gone() {
     const GONE: &str = "Its last screen is gone";
-    let home = TestHome::new();
+    let home = home_where_all_stays_stopped();
     let work = home.path().join("shop-api");
     std::fs::create_dir_all(&work).unwrap();
     let folder = work.display().to_string();

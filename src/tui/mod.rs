@@ -6,6 +6,7 @@ mod asking;
 mod begun;
 pub mod browsers;
 pub mod clipboard;
+pub mod closing;
 pub mod ended;
 pub mod field;
 pub mod find;
@@ -66,12 +67,12 @@ use crate::account;
 use crate::attach::terminal::{self, RawTerminal};
 use crate::browsers::FEW;
 use crate::commands::{
-    Failure, Outcome, browser_url, call, interactive, open_browser, printable, remote_failure,
+    Failure, browser_url, call, interactive, open_browser, printable, remote_failure,
     start_failure, unexpected,
 };
 use crate::ipc::{
-    self, AttachEvent, AttachWriter, Connection, QuestionView, RemoteStatus, Request, Response,
-    SessionView,
+    self, AttachEvent, AttachWriter, Connection, GoingOnView, QuestionView, RemoteStatus, Request,
+    Response, SessionView,
 };
 use crate::language;
 use crate::login;
@@ -105,13 +106,67 @@ const REPORTS_OFF: &[u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1002l";
 
 type Events = mpsc::Sender<(SessionId, Option<AttachEvent>)>;
 
+/// How long the service may take to say what goes on; after that the person is asked.
+const TELLS_WITHIN: Duration = Duration::from_secs(4);
+
+/// How the interface was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Left {
+    Closed,
+    /// The person wants the service to start again, in the version that is installed.
+    Restart,
+}
+
+/// The ids that stay as they are when a workspace is opened; `None` when nothing goes on by
+/// itself.
+fn going_on_by_itself(settings: &Settings) -> Option<Vec<String>> {
+    (!settings.stay_stopped).then(|| settings.not_continued.clone())
+}
+
+/// In which of `sessions` something goes on; `None` when the service does not say.
+async fn what_goes_on(paths: &StatePaths, sessions: &[SessionId]) -> Option<Vec<GoingOnView>> {
+    let ask = async {
+        let mut conn = ipc::connect(paths).await.ok()?;
+        let sessions = sessions.iter().map(SessionId::to_string).collect();
+        match conn.call(Request::GoingOn { sessions }).await.ok()? {
+            Response::GoingOn { sessions } => Some(sessions),
+            _ => None,
+        }
+    };
+    tokio::time::timeout(TELLS_WITHIN, ask).await.ok()?
+}
+
+/// Ends those in which nothing goes on; gives back the others.
+async fn end_idle(paths: &StatePaths, sessions: Vec<SessionId>) -> Vec<(SessionId, String)> {
+    let going = what_goes_on(paths, &sessions).await;
+    let mut kept = Vec::new();
+    for id in sessions {
+        let on = match &going {
+            Some(going) => going.iter().find(|g| id.as_str() == g.session_id),
+            None => {
+                kept.push((id, String::new()));
+                continue;
+            }
+        };
+        if let Some(on) = on {
+            kept.push((id, on.alias.clone()));
+            continue;
+        }
+        if let Ok(mut conn) = ipc::connect(paths).await {
+            let target = id.to_string();
+            let _ = conn.call(Request::Terminate { target }).await;
+        }
+    }
+    kept
+}
+
 /// `weavr workspace open [path]`.
 pub(crate) async fn run(
     mut conn: Connection,
     paths: &StatePaths,
     m: &Messages,
     path: Option<PathBuf>,
-) -> Outcome {
+) -> Result<Left, Failure> {
     let path = match path {
         Some(p) => std::path::absolute(p),
         None => std::env::current_dir(),
@@ -119,12 +174,15 @@ pub(crate) async fn run(
     .map_err(|e| unexpected(m, e))?;
     let (cols, rows) = terminal::size();
     let lost: Vec<String> = conn.lost.iter().map(|s| s.alias.clone()).collect();
+    let mut settings = Settings::load(paths);
+    let shows = interactive() && std::io::stdout().is_terminal();
     let request = Request::OpenWorkspace {
         path: path.clone(),
         cols,
         rows,
         empty: false,
         ended: true,
+        go_on: going_on_by_itself(&settings).filter(|_| shows),
     };
     let reply = call(&mut conn, m, request).await?;
     if let Response::Error { code } = &reply {
@@ -135,11 +193,12 @@ pub(crate) async fn run(
         layout,
         sessions,
         revision,
+        went_on,
     } = reply
     else {
         return Err(unexpected(m, format!("{reply:?}")));
     };
-    if !interactive() || !std::io::stdout().is_terminal() {
+    if !shows {
         let panes: usize = layout.tabs.iter().map(|t| t.root.leaves().len()).sum();
         let running = sessions.iter().filter(|s| s.state == SessionState::Running);
         let running = running.count();
@@ -155,10 +214,9 @@ pub(crate) async fn run(
                 ],
             )
         );
-        return Ok(());
+        return Ok(Left::Closed);
     }
 
-    let mut settings = Settings::load(paths);
     let asked = std::env::var("WEAVR_LANG").ok();
     let system = language::of_the_system;
     let first = language::at_first_start(asked.as_deref(), &mut settings, paths, system);
@@ -190,6 +248,7 @@ pub(crate) async fn run(
     let watcher = tokio::spawn(watch_agents(paths.clone(), service.reports.clone()));
     let marker = tokio::spawn(watch_browsers(paths.clone(), service.reports.clone()));
     service.attach_all(&mut app, &sessions).await;
+    app.tell_went_on(&went_on);
     service.refresh(&mut app).await;
     service.find_tools();
     let result = {
@@ -208,6 +267,9 @@ pub(crate) async fn run(
     marker.abort();
     let _ = service.save(&mut app).await;
     result.map_err(|e| unexpected(m, e))?;
+    if app.restarting {
+        return Ok(Left::Restart);
+    }
     println!(
         "{}",
         app.texts.fmt(
@@ -215,7 +277,7 @@ pub(crate) async fn run(
             &[("path", &app.workspace.display().to_string())]
         )
     );
-    Ok(())
+    Ok(Left::Closed)
 }
 
 /// How often the interface asks the service which sessions and workspaces there are.
@@ -316,7 +378,9 @@ async fn event_loop(
     refresh.tick().await;
     let mut drawn: Option<std::time::Instant> = None;
     loop {
-        let mut fitted = app.arrive();
+        let mut fitted = std::mem::take(&mut app.soon);
+        fitted.extend(app.closings_due(std::time::Instant::now()));
+        fitted.extend(app.arrive());
         fitted.extend(app.fit_sessions(area));
         if service.apply(app, fitted).await? {
             return Ok(());
@@ -505,6 +569,14 @@ enum Report {
     BrowsersChanged(Result<Response, String>, Option<RemoteStatus>),
     /// A session was asked to end; the reason when it did not.
     Terminated(Option<String>),
+    /// In which of these sessions something goes on.
+    GoingOn {
+        why: closing::Purpose,
+        sessions: Vec<SessionId>,
+        going: Option<Vec<GoingOnView>>,
+    },
+    /// What was closed has ended, except these.
+    EndedIdle(Vec<(SessionId, String)>),
     /// The folders offered for a new workspace.
     Projects {
         list: Vec<PathBuf>,
@@ -899,6 +971,20 @@ impl Service<'_> {
                 }
                 self.refresh(app).await;
             }
+            Report::GoingOn {
+                why,
+                sessions,
+                going,
+            } => {
+                let mut effects = Vec::new();
+                let now = std::time::Instant::now();
+                app.told_what_goes_on(why, &sessions, going, now, &mut effects);
+                app.soon.append(&mut effects);
+            }
+            Report::EndedIdle(kept) => {
+                self.refresh(app).await;
+                app.told_kept(kept);
+            }
             Report::Unshared { about, result } => {
                 match result {
                     Ok(()) => {
@@ -1005,6 +1091,7 @@ impl Service<'_> {
                         rows: 24,
                         empty: true,
                         ended: true,
+                        go_on: None,
                     };
                     let reply = self.conn.call(request).await.map_err(failed)?;
                     let Response::Workspace {
@@ -1126,12 +1213,14 @@ impl Service<'_> {
             rows,
             empty: false,
             ended: true,
+            go_on: going_on_by_itself(&app.settings),
         };
         let Some(Response::Workspace {
             path,
             layout,
             sessions,
             revision,
+            went_on,
         }) = self.ask(app, request).await?
         else {
             return Ok(());
@@ -1140,6 +1229,7 @@ impl Service<'_> {
         self.stored = Stored::new(revision, &layout);
         app.switch(path, *layout);
         self.attach_all(app, &sessions).await;
+        app.tell_went_on(&went_on);
         self.refresh(app).await;
         // Makes it the most recent one, which a plain `weavr` opens (W-1).
         self.save(app).await.map(|_| ())
@@ -1161,6 +1251,7 @@ impl Service<'_> {
             let here = weavr_types::workspace_key(&app.workspace);
             let mut running = Vec::new();
             app.descriptions.clear();
+            app.places.clear();
             let before = std::mem::take(&mut app.elsewhere);
             let runs = |id: &SessionId| {
                 let mut running = sessions.iter().filter(|s| s.state == SessionState::Running);
@@ -1171,7 +1262,18 @@ impl Service<'_> {
                 watching::ask_ending(self.paths.clone(), self.reports.clone(), ended);
             }
             for session in sessions {
-                let key = weavr_types::workspace_key(&session.workspace);
+                let home = session.listed_in().to_path_buf();
+                let key = weavr_types::workspace_key(&home);
+                let folder = weavr_types::workspace_key(&session.workspace);
+                if let Ok(id) = SessionId::parse(&session.id) {
+                    let starter = session.started_by.as_deref();
+                    let listed = tree::Listed {
+                        starter: starter.and_then(|s| SessionId::parse(s).ok()),
+                        home: home.clone(),
+                        folder: session.workspace.clone(),
+                    };
+                    app.places.insert(id, listed);
+                }
                 if session.state != SessionState::Running {
                     // It ended before it had a tab, and gets one now.
                     let id = SessionId::parse(&session.id).ok();
@@ -1191,10 +1293,11 @@ impl Service<'_> {
                     app.elsewhere.push(Elsewhere {
                         id,
                         alias: session.alias,
-                        folder: session.workspace,
+                        folder: home,
                     });
                 }
-                places.push((session.id, key));
+                // A share reaches a folder, wherever its terminals are listed.
+                places.push((session.id, folder));
             }
             let now = crate::output::iso8601_utc(crate::output::now_ms());
             let held = crate::access::held(&mut self.conn, self.paths).await;
@@ -1363,6 +1466,28 @@ impl Service<'_> {
                         let refused = reply.map_or_else(Some, |r| refusal(&r, &texts));
                         let _ = reports.send(Report::Terminated(refused));
                     });
+                }
+                Effect::WhatGoesOn { sessions, why } => {
+                    let (paths, reports) = (self.paths.clone(), self.reports.clone());
+                    tokio::spawn(async move {
+                        let going = what_goes_on(&paths, &sessions).await;
+                        let _ = reports.send(Report::GoingOn {
+                            why,
+                            sessions,
+                            going,
+                        });
+                    });
+                }
+                Effect::EndIdle { sessions } => {
+                    let (paths, reports) = (self.paths.clone(), self.reports.clone());
+                    tokio::spawn(async move {
+                        let kept = end_idle(&paths, sessions).await;
+                        let _ = reports.send(Report::EndedIdle(kept));
+                    });
+                }
+                Effect::Restart => {
+                    app.restarting = true;
+                    return Ok(true);
                 }
                 Effect::RenameSession { session, alias } => {
                     let target = session.to_string();

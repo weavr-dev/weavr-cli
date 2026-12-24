@@ -1,13 +1,15 @@
 //! Weavr's own updates as the settings show them (`update-1`): the switch, the version that
-//! runs, and a look for a newer one. The local service looks and installs.
+//! runs, and the one step that comes next (`update-2`). The local service looks and installs.
 
 use std::time::{Duration, Instant};
 
 use weavr_client::{Request, UpdateView};
 
 use super::app::{App, Effect};
+use super::closing::Purpose;
 use super::form::{Does, Row};
-use super::overlay::{Action, Overlay, Page};
+use super::overlay::{Action, Overlay, Page, Panel};
+use crate::ipc::GoingOnView;
 use crate::messages::Messages;
 
 /// How often the interface asks the service whether a new version waits. That reads a file;
@@ -19,16 +21,20 @@ pub enum UpdateAsk {
     /// How things are; nothing is looked up.
     See,
     Look,
+    /// With automatic updates on, a look installs what it finds.
+    LookAndInstall,
     Install,
+    /// First it is asked what goes on.
+    Restart,
     Automatic(bool),
 }
 
 impl UpdateAsk {
     pub(super) fn request(self) -> Request {
         match self {
-            UpdateAsk::See => Request::UpdateStatus { look: false },
+            UpdateAsk::See | UpdateAsk::Restart => Request::UpdateStatus { look: false },
             UpdateAsk::Look => Request::UpdateStatus { look: true },
-            UpdateAsk::Install => Request::UpdateNow,
+            UpdateAsk::LookAndInstall | UpdateAsk::Install => Request::UpdateNow,
             UpdateAsk::Automatic(on) => Request::UpdateAutomatic { on },
         }
     }
@@ -45,12 +51,14 @@ pub struct Updates {
     asked: Option<Instant>,
 }
 
-/// The text of what can be done about the version, and that: what was found is installed with
-/// the row that found it.
+/// The one step that comes next, and its text (`update-2`).
 fn next(view: &UpdateView) -> (&'static str, UpdateAsk) {
-    match view.available.is_some() && view.installed.is_none() {
-        true => ("tui.updates.install", UpdateAsk::Install),
-        false => ("tui.updates.look", UpdateAsk::Look),
+    let found = view.available.is_some() || view.app_available.is_some();
+    match (&view.installed, found) {
+        (Some(_), _) => ("tui.updates.restart", UpdateAsk::Restart),
+        (None, true) => ("tui.updates.install", UpdateAsk::Install),
+        (None, false) if view.automatic => ("tui.updates.look", UpdateAsk::LookAndInstall),
+        (None, false) => ("tui.updates.look", UpdateAsk::Look),
     }
 }
 
@@ -82,11 +90,43 @@ impl App {
 
     /// Asks the service; one thing at a time.
     pub(super) fn ask_updates(&mut self, ask: UpdateAsk, effects: &mut Vec<Effect>) {
-        if self.updates.doing.is_none() {
+        if ask == UpdateAsk::Restart {
+            effects.push(Effect::WhatGoesOn {
+                sessions: Vec::new(),
+                why: Purpose::Restart,
+            });
+        } else if self.updates.doing.is_none() {
             self.updates.doing = Some(ask);
             self.updates.refused = None;
             effects.push(Effect::Update(ask));
         }
+    }
+
+    /// Before the service starts again: whatever works or waits is named, and the person decides.
+    pub(super) fn told_before_restart(
+        &mut self,
+        going: Option<Vec<GoingOnView>>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let lines = match &going {
+            Some(going) if going.is_empty() => {
+                effects.push(Effect::Restart);
+                return;
+            }
+            Some(going) => self.going_lines(going),
+            None => Vec::new(),
+        };
+        let mut lines = lines;
+        lines.push(self.texts.get("tui.restart.about"));
+        self.overlay = Some(Overlay::Panel(Panel {
+            title: self.texts.get("tui.restart.title"),
+            lines,
+            items: vec![
+                self.item("tui.restart.later", Action::Dismiss),
+                self.item("tui.restart.now", Action::RestartWeavr),
+            ],
+            ..Panel::default()
+        }));
     }
 
     /// What the service answered: how things are now, or the code of a refusal.
@@ -104,6 +144,7 @@ impl App {
                     && view.installed.is_none()
                 {
                     view.available = old.available;
+                    view.app_available = old.app_available;
                     view.problem = view.problem.or(old.problem);
                 }
                 self.updates.view = Some(view);
@@ -138,10 +179,26 @@ impl App {
         );
         let problem = updates.refused.as_ref().or(view.problem.as_ref());
         let problem = problem.map(|code| words(texts, code));
-        let running = view.running.as_str();
-        let with = |key: &str, build: &str| texts.fmt(key, &[("build", build)]);
+        let running = weavr_client::number(&view.running);
+        let with =
+            |key: &str, build: &str| texts.fmt(key, &[("build", weavr_client::number(build))]);
+        let about_look = match view.automatic {
+            true => "tui.updates.about_look_install",
+            false => "tui.updates.about_look",
+        };
+        // For reports: the number alone does not say what it was made from.
+        let build = weavr_client::commit(&view.running)
+            .map(|commit| texts.fmt("tui.updates.about_build", &[("commit", commit)]));
+        let about_look = match build {
+            Some(build) => format!("{} {build}", texts.get(about_look)),
+            None => texts.get(about_look),
+        };
         let (value, about) = match (&view.installed, &view.available, &problem) {
-            _ if matches!(updates.doing, Some(UpdateAsk::Look)) => {
+            _ if matches!(
+                updates.doing,
+                Some(UpdateAsk::Look | UpdateAsk::LookAndInstall)
+            ) =>
+            {
                 (texts.get("tui.updates.looking"), String::new())
             }
             _ if matches!(updates.doing, Some(UpdateAsk::Install)) => {
@@ -156,11 +213,17 @@ impl App {
                 with("tui.updates.available", build),
                 texts.get("tui.updates.about_available"),
             ),
-            (None, None, None) if view.checked_at_ms > 0 => (
-                with("tui.updates.current", running),
-                texts.get("tui.updates.about_look"),
+            (None, None, None) if view.app_available.is_some() => (
+                with(
+                    "tui.updates.app",
+                    view.app_available.as_deref().unwrap_or_default(),
+                ),
+                texts.get("tui.updates.about_available"),
             ),
-            _ => (running.to_owned(), texts.get("tui.updates.about_look")),
+            (None, None, None) if view.checked_at_ms > 0 => {
+                (with("tui.updates.current", running), about_look)
+            }
+            _ => (running.to_owned(), about_look),
         };
         let (key, ask) = next(view);
         let look = Row::new(texts.get(key), value, Does::Open(Action::Update(ask)));
@@ -190,7 +253,7 @@ mod tests {
 
     fn view() -> UpdateView {
         UpdateView {
-            automatic: true,
+            automatic: false,
             running: "0.1.0+aaaaaaa".into(),
             checked_at_ms: 1,
             ..UpdateView::default()
@@ -223,6 +286,11 @@ mod tests {
     #[test]
     fn the_switch_goes_to_the_service_and_shows_what_it_says() {
         let mut app = app();
+        let on = UpdateView {
+            automatic: true,
+            ..view()
+        };
+        app.updates_told(UpdateAsk::See, Ok(on));
         assert_eq!(row(&mut app, "Update automatically")[1], "on");
         let off = Effect::Update(UpdateAsk::Automatic(false));
         assert_eq!(app.on_keys(b"\x1b[C", AREA), [off]);
@@ -239,9 +307,11 @@ mod tests {
     #[test]
     fn a_look_finds_a_version_and_the_same_row_installs_it() {
         let mut app = app();
-        assert_eq!(row(&mut app, "Look for")[1], "0.1.0+aaaaaaa · up to date");
+        let [_, value, about] = row(&mut app, "Check for");
+        assert_eq!(value, "0.1.0 · up to date");
+        assert!(about.ends_with("This is build aaaaaaa."), "{about}");
         assert_eq!(app.on_keys(b"\r", AREA), [Effect::Update(UpdateAsk::Look)]);
-        assert_eq!(row(&mut app, "Look for")[1], "looking…");
+        assert_eq!(row(&mut app, "Check for")[1], "looking…");
         assert!(app.on_keys(b"\r", AREA).is_empty(), "one at a time");
         let available = Some("0.2.0+bbbbbbb".to_owned());
         let found = UpdateView {
@@ -252,8 +322,8 @@ mod tests {
         assert!(!app.update_ready());
         // The regular glance does not forget it.
         app.updates_told(UpdateAsk::See, Ok(view()));
-        let [_, value, about] = row(&mut app, "Install");
-        assert_eq!(value, "0.2.0+bbbbbbb");
+        let [_, value, about] = row(&mut app, "Download");
+        assert_eq!(value, "0.2.0");
         assert!(about.contains("No terminal ends"), "{about}");
         // An Enter that was meant for the look installs nothing.
         assert_eq!(app.on_keys(b"\r", AREA), []);
@@ -269,28 +339,101 @@ mod tests {
         };
         app.updates_told(UpdateAsk::Install, Ok(done));
         assert!(app.update_ready());
-        let [_, value, about] = row(&mut app, "Look for");
-        assert_eq!(value, "0.2.0+bbbbbbb is ready");
-        assert!(about.contains("restart"), "{about}");
+        let [_, value, about] = row(&mut app, "Restart Weavr now");
+        assert_eq!(value, "0.2.0 is ready");
+        assert!(about.contains("go on"), "{about}");
+        assert_eq!(update_buttons(&app), 1);
         app.overlay = None;
         assert!(app.status_bar(AREA).left.1.contains("↑ New version ready"));
+    }
+
+    fn update_buttons(app: &App) -> usize {
+        let button = |r: &&Row| matches!(r.does, Does::Open(Action::Update(_)));
+        app.update_rows().iter().filter(button).count()
+    }
+
+    #[test]
+    fn with_automatic_updates_a_look_installs_too() {
+        let mut app = app();
+        let on = UpdateView {
+            automatic: true,
+            ..view()
+        };
+        app.updates_told(UpdateAsk::See, Ok(on));
+        row(&mut app, "Check for");
+        let look = UpdateAsk::LookAndInstall;
+        assert_eq!(app.on_keys(b"\r", AREA), [Effect::Update(look)]);
+        assert!(matches!(look.request(), Request::UpdateNow));
+        assert_eq!(row(&mut app, "Check for")[1], "looking…");
+        assert_eq!(update_buttons(&app), 1);
+    }
+
+    #[test]
+    fn a_new_version_of_the_app_alone_is_offered_too() {
+        let mut app = app();
+        let found = UpdateView {
+            app_available: Some("0.3.0+ccccccc".into()),
+            ..view()
+        };
+        app.updates_told(UpdateAsk::Look, Ok(found));
+        app.updates_told(UpdateAsk::See, Ok(view()));
+        let [_, value, _] = row(&mut app, "Download");
+        assert_eq!(value, "the app 0.3.0");
+    }
+
+    #[test]
+    fn a_restart_asks_only_when_something_goes_on() {
+        let mut app = app();
+        let mut effects = Vec::new();
+        app.ask_updates(UpdateAsk::Restart, &mut effects);
+        let (sessions, why) = (Vec::new(), Purpose::Restart);
+        assert_eq!(effects, [Effect::WhatGoesOn { sessions, why }]);
+        let told = |app: &mut App, going| {
+            let mut effects = Vec::new();
+            let now = Instant::now();
+            app.told_what_goes_on(Purpose::Restart, &[], going, now, &mut effects);
+            effects
+        };
+        assert_eq!(told(&mut app, Some(vec![])), [Effect::Restart]);
+        let works = GoingOnView {
+            session_id: "ses_1".into(),
+            alias: "api".into(),
+            what: "Claude Code".into(),
+            stage: Some(weavr_types::Stage::Thinking),
+            agent: true,
+        };
+        for (going, line) in [
+            (Some(vec![works]), "api: Claude Code is working."),
+            (None, "What runs"),
+        ] {
+            assert!(told(&mut app, going).is_empty());
+            let Some(Overlay::Panel(panel)) = &app.overlay else {
+                panic!("no question")
+            };
+            assert!(panel.lines[0].starts_with(line), "{:?}", panel.lines);
+            assert_eq!(panel.items[panel.selected].action, Action::Dismiss);
+            assert_eq!(panel.items[1].action, Action::RestartWeavr);
+        }
+        let mut effects = Vec::new();
+        app.act(Action::RestartWeavr, AREA, &mut effects);
+        assert_eq!(effects, [Effect::Restart]);
     }
 
     #[test]
     fn a_refusal_is_said_in_words_and_an_old_service_has_no_rows() {
         let mut app = app();
-        row(&mut app, "Look for");
+        row(&mut app, "Check for");
         app.on_keys(b"\r", AREA);
         app.updates_told(UpdateAsk::Look, Err("update_unreachable".into()));
-        let [_, value, about] = row(&mut app, "Look for");
-        assert_eq!(value, "0.1.0+aaaaaaa");
+        let [_, value, about] = row(&mut app, "Check for");
+        assert_eq!(value, "0.1.0");
         assert!(about.contains("weavr.dev could not be reached"), "{about}");
         app.a_while_later(AREA);
         let problem = Some("update_not_a_release".to_owned());
         app.on_keys(b"\r", AREA);
         app.updates_told(UpdateAsk::Look, Ok(UpdateView { problem, ..view() }));
         app.updates_told(UpdateAsk::See, Ok(view()));
-        let [_, _, about] = row(&mut app, "Look for");
+        let [_, _, about] = row(&mut app, "Check for");
         assert!(about.contains("built by hand"), "{about}");
         let mut old = App::new("C:/proje".into(), Layout::new(None), Vec::new());
         old.updates_told(UpdateAsk::See, Err("unsupported_request".into()));

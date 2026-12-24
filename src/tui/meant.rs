@@ -101,11 +101,16 @@ fn does_harm(action: &Action) -> bool {
         | Action::NoneContinues
         | Action::TeachLater
         | Action::Terminate(_)
-        | Action::TerminateTab(..)
+        | Action::EndAndClose(..)
+        | Action::ToBackground(_)
+        | Action::RestartWeavr
         | Action::ForgetWorkspace(_) => true,
         Action::Do(command) => matches!(
             command,
-            TuiCommand::ClosePane | TuiCommand::CloseTab | TuiCommand::CutBrowsers
+            TuiCommand::ClosePane
+                | TuiCommand::CloseTab
+                | TuiCommand::Background
+                | TuiCommand::CutBrowsers
         ),
         Action::Dismiss
         | Action::OpenPage(_)
@@ -130,10 +135,18 @@ fn does_harm(action: &Action) -> bool {
         | Action::OpenUnsent(_)
         | Action::OpenShare(_)
         | Action::Choose(_)
-        | Action::Update(UpdateAsk::See | UpdateAsk::Look | UpdateAsk::Automatic(_))
+        | Action::Update(
+            UpdateAsk::See
+            | UpdateAsk::Look
+            | UpdateAsk::LookAndInstall
+            | UpdateAsk::Automatic(_)
+            | UpdateAsk::Restart,
+        )
         | Action::CopyPairCode
         | Action::AskForgetBrowser { .. }
-        | Action::AskTerminateTab(_)
+        | Action::TakeBackClosed
+        | Action::ToggleAskClosing
+        | Action::ToggleGoingOn
         | Action::SplitSide(_)
         | Action::SplitStacked(_)
         | Action::NewTab

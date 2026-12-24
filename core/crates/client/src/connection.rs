@@ -18,6 +18,16 @@ pub fn built_at() -> Option<u64> {
     env!("WEAVR_BUILT_AT").parse().ok()
 }
 
+/// The version number in a build: all that people are shown (`update-2`, V-3).
+pub fn number(build: &str) -> &str {
+    build.split_once('+').map_or(build, |(number, _)| number)
+}
+
+/// The commit in a build; `None` in one made by hand.
+pub fn commit(build: &str) -> Option<&str> {
+    build.split_once('+').map(|(_, commit)| commit)
+}
+
 /// Whether the running service is of another build than the release `installed`: an update
 /// replaces the program and leaves the running service, and its sessions, alone. A build made
 /// by hand does not know its commit and never says so.
@@ -163,6 +173,13 @@ pub async fn read_control<S: tokio::io::AsyncRead + Unpin, T: serde::de::Deseria
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_is_a_number_and_a_commit() {
+        assert_eq!(number("1.0.2+7c1b31b"), "1.0.2");
+        assert_eq!(commit("1.0.2+7c1b31b"), Some("7c1b31b"));
+        assert_eq!((number("1.0.2"), commit("1.0.2")), ("1.0.2", None));
+    }
 
     #[test]
     fn a_release_notices_a_service_of_another_build() {

@@ -88,11 +88,22 @@ impl App {
                 self.move_workspace(&path, to, effects);
             }
             Action::CloseTab(index) => {
-                if index < self.layout.tabs.len() {
-                    self.layout.close_tab(index);
-                    effects.push(Effect::SaveLayout);
+                if let Some(tab) = self.tab_closing(index) {
+                    self.close(tab, effects);
                 }
             }
+            Action::EndAndClose(what, sessions) => self.end_and_close(what, &sessions, effects),
+            Action::ToBackground(what) => self.leave_running(what, effects),
+            Action::TakeBackClosed => self.take_back(effects),
+            Action::ToggleAskClosing => {
+                self.settings.ask_before_closing = !self.settings.ask_before_closing;
+                effects.push(Effect::SaveSettings);
+            }
+            Action::ToggleGoingOn => {
+                self.settings.stay_stopped = !self.settings.stay_stopped;
+                effects.push(Effect::SaveSettings);
+            }
+            Action::RestartWeavr => effects.push(Effect::Restart),
             Action::Do(command) => self.command(command, area, effects),
             Action::GoTo(id) => self.go_to(&id, effects),
             Action::LookAt(id, child) => {
@@ -134,38 +145,6 @@ impl App {
                     ],
                     ..Panel::default()
                 }));
-            }
-            Action::AskTerminateTab(index) => {
-                let sessions = self.running_in_tab(index);
-                let names = sessions.iter().filter_map(|id| self.name_of(id));
-                let names = names.collect::<Vec<_>>().join(", ");
-                self.overlay = Some(Overlay::Panel(Panel {
-                    title: self.texts.get("tui.terminate_tab_title"),
-                    lines: vec![
-                        self.texts
-                            .fmt("tui.confirm_terminate_tab", &[("names", &names)]),
-                    ],
-                    items: vec![
-                        self.item("tui.menu.keep_running", Action::Dismiss),
-                        self.item(
-                            "tui.menu.terminate_now",
-                            Action::TerminateTab(index, sessions),
-                        ),
-                    ],
-                    ..Panel::default()
-                }));
-            }
-            Action::TerminateTab(index, sessions) => {
-                // Only what the person was asked about: the tabs may have changed meanwhile.
-                if self.running_in_tab(index) == sessions {
-                    for session in sessions {
-                        self.line_is_given_up(&session);
-                        self.endings.wanted(&session);
-                        effects.push(Effect::Terminate { session });
-                    }
-                    self.layout.close_tab(index);
-                    effects.push(Effect::SaveLayout);
-                }
             }
             Action::Terminate(session) => {
                 self.line_is_given_up(&session);

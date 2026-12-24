@@ -157,7 +157,10 @@ pub(crate) fn connect_failure(m: &Messages, paths: &StatePaths, e: ConnectError)
     match e {
         ConnectError::Incompatible { daemon_version } => failure(
             EXIT_UNEXPECTED,
-            m.fmt("error.incompatible", &[("version", &daemon_version)]),
+            m.fmt(
+                "error.incompatible",
+                &[("version", ipc::number(&daemon_version))],
+            ),
         ),
         ConnectError::ServiceMissing => failure(EXIT_UNREACHABLE, m.get("error.core_missing")),
         _ => failure(
@@ -322,7 +325,27 @@ async fn open_interface(paths: &StatePaths, m: &Messages, program: &Path) -> Out
         _ => None,
     };
     let folder = start_folder(current, weavr_client::user_home().as_deref(), last);
-    crate::tui::run(conn, paths, m, Some(folder)).await
+    interface(conn, paths, m, Some(folder), program).await
+}
+
+/// Shows the interface until it is left. When it was left for a restart, the service of the
+/// installed version runs afterwards; this program is still the old one, so the person types
+/// `weavr` again.
+async fn interface(
+    conn: Connection,
+    paths: &StatePaths,
+    m: &Messages,
+    path: Option<PathBuf>,
+    program: &Path,
+) -> Outcome {
+    if crate::tui::run(conn, paths, m, path).await? == crate::tui::Left::Restart {
+        stop_service(paths, m).await?;
+        client::connect_or_start(paths, program)
+            .await
+            .map_err(|e| connect_failure(m, paths, e))?;
+        println!("{}", m.get("update.restarted"));
+    }
+    Ok(())
 }
 
 async fn execute(command: Option<Command>, m: &Messages, program: &Path) -> Outcome {
@@ -396,7 +419,7 @@ async fn execute(command: Option<Command>, m: &Messages, program: &Path) -> Outc
         } => describe(&mut conn, m, &target, &text.unwrap_or_default()).await,
         Command::Workspace {
             action: WorkspaceAction::Open { path },
-        } => crate::tui::run(conn, &paths, m, path).await,
+        } => interface(conn, &paths, m, path, program).await,
         Command::Workspace {
             action: WorkspaceAction::List { json },
         } => workspace_list(&mut conn, m, json).await,
