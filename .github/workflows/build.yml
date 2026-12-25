@@ -2,14 +2,19 @@
 #
 # Only `pull_request`: code of a stranger runs here, so it gets no rights and nothing worth
 # taking. A title, a branch name or a commit message reaches a script through `env:` only.
+#
+# The Mac here is one with an Intel processor. Those with an Apple processor are scarce at GitHub: on
+# 2026-12-25 three jobs waited 10, 28 and 64 minutes for one, and the last was cancelled without it.
+# Both run the same macOS and nothing in the source asks for the processor, so a pull request does
+# not wait for one.
 name: build
 
 on:
   push:
     branches: [main]
+  # Not started again by an edit (`edited`): every correction of the description would end a run and
+  # start all systems anew.
   pull_request:
-    # `edited`: a title that was repaired is looked at again.
-    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 # A newer push ends the older run of the same pull request. Runs on main all finish.
@@ -25,6 +30,32 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  # Documents alone cannot break a system. Only a pull request may leave the systems out: the run on
+  # main fills the caches.
+  what:
+    name: what this change touches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      program: ${{ steps.look.outputs.program }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge that GitHub made and, as its first parent, the target.
+          fetch-depth: 2
+
+      - id: look
+        run: |
+          program=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
+            printf '%s\n' "$changed"
+            # Only at the top: skill/SKILL.md is part of the program.
+            grep -qvE '^([^/]+\.md|LICENSE)$' <<< "$changed" || program=false
+          fi
+          echo "program=$program" | tee -a "$GITHUB_OUTPUT"
+
   quick:
     name: format, title and commits
     runs-on: ubuntu-24.04
@@ -49,7 +80,7 @@ jobs:
         run: |
           kinds='feat|fix|docs|test|refactor|perf|build|ci|chore|style|revert'
           if ! printf '%s\n' "$TITLE" | grep -qE "^($kinds)(\([^()]+\))?!?: [^ ]"; then
-            echo "::error::Please edit the title so that it starts with its kind, as in \"fix(tui): keep the cursor in the field\". Kinds: ${kinds//|/, }."
+            echo "::error::Please edit the title so that it starts with its kind, as in \"fix(tui): keep the cursor in the field\". Kinds: ${kinds//|/, }. Then close the pull request and open it again: that starts the checks anew."
             exit 1
           fi
 
@@ -89,6 +120,8 @@ jobs:
 
   tests:
     name: tests (${{ matrix.system }})
+    needs: what
+    if: needs.what.outputs.program == 'true'
     strategy:
       # Everybody sees at once how it went on each system.
       fail-fast: false
@@ -101,7 +134,7 @@ jobs:
           - { system: ubuntu-24.04-arm, python: python3, flags: "", core: true }
           # `core: false`: no core is published for macOS yet. No test is lost by that, because
           # those that start a core are for Windows. Make it true once the releases have one.
-          - { system: macos-15, python: python3, flags: "", core: false }
+          - { system: macos-15-intel, python: python3, flags: "", core: false }
     runs-on: ${{ matrix.system }}
     timeout-minutes: 30
     env:
@@ -181,18 +214,23 @@ jobs:
         run: echo "::error::If your change did not touch Cargo.lock, this is not about your change. An advisory can appear on any day. Cargo.lock comes from https://github.com/weavr-dev/weavr and is repaired there."
 
   # The one name that a merge asks for, so that a system can be added above without a change to the
-  # settings. A job that was skipped or cancelled did not succeed.
+  # settings. A job that was cancelled did not succeed, nor did one that was skipped: only a change
+  # of documents may leave the systems out.
   checks:
     if: always()
-    needs: [quick, tests, licences]
+    needs: [what, quick, tests, licences]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every job succeeded
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "$RESULTS"
-          for result in $RESULTS; do
-            [ "$result" = success ] || { echo "::error::Not every check succeeded. The jobs above say which."; exit 1; }
-          done
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e '
+            (.what.outputs.program == "false") as $documents
+            | all(to_entries[]; .value.result == "success"
+                or (.key == "tests" and $documents and .value.result == "skipped"))' <<< "$NEEDS" > /dev/null || {
+            echo "::error::Not every check succeeded. The jobs above say which."
+            exit 1
+          }

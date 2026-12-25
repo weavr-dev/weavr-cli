@@ -27,14 +27,14 @@ The [contribution rules](https://github.com/weavr-dev/weavr/blob/main/CONTRIBUTI
 
 ## What runs on a pull request
 
-For contributors from outside, the checks start after a maintainer has said yes. A merge needs all of them; the last one, `checks`, sums them up.
+For contributors from outside, the checks start after a maintainer has said yes. A merge needs all of them; the last one, `checks`, sums them up. A change of documents alone (the Markdown files at the top and `LICENSE`) skips the systems. The Mac has an Intel processor; those with Apple silicon are too scarce at GitHub to wait for.
 
 | Check | Where | On your computer |
 | --- | --- | --- |
 | Format | Linux | `cargo fmt --check -p weavr-cli` |
 | The title is a [Conventional Commit](https://www.conventionalcommits.org), such as `docs: name the folders` | | |
 | No commit message has a line `Co-authored-by` or `Generated with` | | `git log main..` |
-| Lints | Windows, Linux (x86_64 and ARM64), macOS (ARM64) | `cargo clippy --all-targets --locked -- -D warnings` |
+| Lints | Windows, Linux (x86_64 and ARM64), macOS (Intel) | `cargo clippy --all-targets --locked -- -D warnings` |
 | Tests | The same | `cargo test --locked`. On Windows they need a core: see [Test](README.md#test) |
 | The release build says its version | The same | `cargo build --release --locked`, then `target/release/weavr --version` |
 | It starts a terminal with the published core, lists it and ends | The same without macOS, for which no core is published yet | |
