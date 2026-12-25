@@ -9,11 +9,11 @@ The `weavr` command of [Weavr](https://weavr.dev): your terminals and coding age
   <img src="assets/screens/workspace-light.svg" alt="Weavr with one project: its terminals and agents on the left, three terminals on the right, one of them waiting for an answer">
 </picture>
 
-Weavr is at version 0.1: it is early, and parts of it still change.
+Weavr is early, and parts of it still change.
 
 ## Where changes are made
 
-**For now, changes are made in the [`weavr`](https://github.com/weavr-dev/weavr) repository, under `apps/weavr`, and arrive here by an export.** A change made here would be overwritten by the next one, so please send pull requests there. [`core/README.md`](core/README.md) names the commit this is a copy of. This note goes when the command is worked on here.
+**For now, the command is worked on in the [`weavr`](https://github.com/weavr-dev/weavr) repository, under `apps/weavr`, and arrives here by an export.** Please send a pull request for the command there: the next export would undo it here. Only this repository's own files, such as this page, are changed here. [CONTRIBUTING.md](CONTRIBUTING.md#where-your-pull-request-goes) lists what goes where, and [`core/README.md`](core/README.md) names the commit this is a copy of. This note goes when the command is worked on here.
 
 ## What it does
 
@@ -72,21 +72,22 @@ To run, the command needs the core. It looks for `weavr-core` in its own folder,
 
 ## Test
 
-Most tests start a real core. `tools/published-core.py` fetches the published one for your computer, checks its SHA-256 and prints where it is. It does not touch an installed Weavr:
+On Linux and macOS no test needs a core:
+
+```sh
+cargo test --locked
+```
+
+On Windows there are more: those of the interface in a terminal and of most commands start a real core. `tools/published-core.py` fetches the published one for your computer, checks its SHA-256 and prints where it is. It does not touch an installed Weavr:
 
 ```powershell
 $env:WEAVR_CORE = python tools/published-core.py target/published-core
 cargo test --locked
 ```
 
-```sh
-export WEAVR_CORE="$(python3 tools/published-core.py target/published-core)"
-cargo test --locked
-```
-
 The published core can be older than a test expects. [The workflow](.github/workflows/build.yml) then leaves that test out by name, with the reason. None is left out today.
 
-The tests use folders of their own, never the Weavr you work with. Run them outside a Weavr terminal: programs in one may not do everything a person may. The tests of the interface and most of the commands run on Windows only.
+The tests use folders of their own, never the Weavr you work with. Run them outside a Weavr terminal: programs in one may not do everything a person may.
 
 ## Contributing
 

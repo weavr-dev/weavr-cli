@@ -1,0 +1,19 @@
+# What the libraries of the command may bring with them: https://embarkstudios.github.io/cargo-deny/
+# Cargo.lock comes from https://github.com/weavr-dev/weavr, so a library is replaced or raised there.
+
+[advisories]
+# An advisory that has to be lived with for a while goes here, with the reason.
+ignore = []
+# That a library is no longer looked after is ours to solve only where we chose it ourselves.
+unmaintained = "workspace"
+
+[licenses]
+# What is in use today, and no more. Libraries that only the tests use are not part of the program.
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib"]
+# It asks to share changes to its own files; there are none here.
+exceptions = [{ crate = "option-ext", allow = ["MPL-2.0"] }]
+
+[sources]
+# crates.io only.
+unknown-registry = "deny"
+unknown-git = "deny"

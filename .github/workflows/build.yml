@@ -1,67 +1,135 @@
-# Checks the command on Windows and Linux, with the core that is published. It publishes nothing.
+# Checks a pull request on every system, with the core that is published. It publishes nothing.
+#
+# Only `pull_request`: code of a stranger runs here, so it gets no rights and nothing worth
+# taking. A title, a branch name or a commit message reaches a script through `env:` only.
 name: build
 
 on:
   push:
     branches: [main]
   pull_request:
+    # `edited`: a title that was repaired is looked at again.
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
+# A newer push ends the older run of the same pull request. Runs on main all finish.
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
+  CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  check:
+  quick:
+    name: format, title and commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The one that rust-toolchain.toml names.
+      - name: Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Format
+        run: cargo fmt --check -p weavr-cli
+
+      - name: The title is a Conventional Commit
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          kinds='feat|fix|docs|test|refactor|perf|build|ci|chore|style|revert'
+          if ! printf '%s\n' "$TITLE" | grep -qE "^($kinds)(\([^()]+\))?!?: [^ ]"; then
+            echo "::error::Please edit the title so that it starts with its kind, as in \"fix(tui): keep the cursor in the field\". Kinds: ${kinds//|/, }."
+            exit 1
+          fi
+
+      - name: No attribution lines in the commits
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          wrong=0
+          for commit in $(git rev-list "$BASE..$HEAD"); do
+            if git show -s --format=%B "$commit" | LC_ALL=C grep -aiE '^[^a-z]*(co-authored-by:|generated with )'; then
+              echo "in commit $commit"
+              wrong=1
+            fi
+          done
+          if [ "$wrong" = 1 ]; then
+            echo "::error::Please take the lines \"Co-authored-by\" and \"Generated with\" out of the commit messages (git rebase, then git push --force-with-lease)."
+            exit 1
+          fi
+
+      # An export names another commit in core/README.md. Anything else that changes these files
+      # is lost at the next export, so its author should know early. It says so and stays green.
+      - name: Files that weavr writes
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          changed=$(git diff --name-only "$BASE...$HEAD")
+          own='^(\.github/.*|tools/.*|core/README\.md|README\.md|CONTRIBUTING\.md|deny\.toml|\.gitignore|\.gitattributes)$'
+          lost=$(printf '%s\n' "$changed" | grep -vE "$own" || true)
+          if [ -n "$lost" ] && ! printf '%s\n' "$changed" | grep -qx 'core/README.md'; then
+            printf '%s\n' "$lost" | sed 's/^/- /'
+            echo "::warning title=Please send this to weavr::This changes files that come from https://github.com/weavr-dev/weavr, where the command is under apps/weavr. The next export would undo it here. CONTRIBUTING.md says what goes where; the log of this step names the files."
+          fi
+
+  tests:
+    name: tests (${{ matrix.system }})
     strategy:
+      # Everybody sees at once how it went on each system.
       fail-fast: false
       matrix:
         include:
-          # No separate runtime to install. For every step, so that nothing is built twice.
-          - { system: "${{ github.actor == vars.WINDOWS_RUNNER_FOR && vars.WINDOWS_RUNNER || 'windows-latest' }}", python: python, flags: "-C target-feature=+crt-static" }
-          # LINUX_RUNNER, a variable of the repository, names a machine of our own.
-          - { system: "${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}", python: python3, flags: "" }
+          # Machines by exact name: a new image must not turn a pull request red.
+          # Windows needs no separate runtime. For every step, so that nothing is built twice.
+          - { system: windows-2025, python: python, flags: "-C target-feature=+crt-static", core: true }
+          - { system: ubuntu-24.04, python: python3, flags: "", core: true }
+          - { system: ubuntu-24.04-arm, python: python3, flags: "", core: true }
+          # `core: false`: no core is published for macOS yet. No test is lost by that, because
+          # those that start a core are for Windows. Make it true once the releases have one.
+          - { system: macos-15, python: python3, flags: "", core: false }
     runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
     env:
       RUSTFLAGS: ${{ matrix.flags }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: What was built last time
-        if: vars.LINUX_RUNNER != '' && matrix.system == vars.LINUX_RUNNER
-        run: |
-          [ -n "$WEAVR_CACHE" ] || exit 0
-          mkdir -p "$WEAVR_CACHE/build/cli"
-          touch "$WEAVR_CACHE/build/cli"
-          ln -sfn "$WEAVR_CACHE/build/cli" target
+      - name: Rust
+        run: rustup toolchain install --no-self-update
 
-      - name: What was built last time
-        if: runner.environment != 'github-hosted' && runner.os == 'Windows'
-        run: |
-          mkdir -p "$WEAVR_CACHE/build/cli"
-          touch "$WEAVR_CACHE/build/cli"
-          MSYS_NO_PATHCONV=1 cmd /c mklink /J target "$(cygpath -w "$WEAVR_CACHE/build/cli")"
+      # Only main fills the cache. What a pull request saves, no other one can read, and it pushes
+      # out what all of them share.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
+      - name: Lints
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Format and lints
-        run: |
-          cargo fmt --check -p weavr-cli
-          cargo clippy --all-targets --locked -- -D warnings
-
-      # The command here and the core from weavr.dev come from different commits, as they do on a
+      # The command here and the published core come from different commits, as they do on a
       # computer where one of them was renewed.
       - name: The published core
+        if: matrix.core
         run: |
           core=$(${{ matrix.python }} tools/published-core.py target/published-core)
           echo "WEAVR_CORE=$core" >> "$GITHUB_ENV"
@@ -78,3 +146,53 @@ jobs:
           said=$(target/release/weavr --version | tr -d '\r')
           echo "$said"
           [ "$said" = "weavr $version" ]
+
+      # What a person does first. The tests do it on Windows only.
+      - name: It starts a terminal, lists it and ends
+        if: matrix.core
+        env:
+          WEAVR_HOME: ${{ runner.temp }}/weavr-home
+          WEAVR_CREDENTIAL_FILE: ${{ runner.temp }}/weavr-home/credential.test
+          # No release is looked for.
+          WEAVR_RELEASES_URL: http://127.0.0.1:9
+          WEAVR_LANG: en
+        run: |
+          mkdir -p "$WEAVR_HOME"
+          target/release/weavr session start --name first -- sleep 600
+          target/release/weavr sessions | tee listed.log
+          grep -q '^first ' listed.log
+          target/release/weavr daemon stop --yes
+
+  licences:
+    name: licences and advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories licenses sources
+
+      - name: What to do about it
+        if: failure()
+        run: echo "::error::If your change did not touch Cargo.lock, this is not about your change. An advisory can appear on any day. Cargo.lock comes from https://github.com/weavr-dev/weavr and is repaired there."
+
+  # The one name that a merge asks for, so that a system can be added above without a change to the
+  # settings. A job that was skipped or cancelled did not succeed.
+  checks:
+    if: always()
+    needs: [quick, tests, licences]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || { echo "::error::Not every check succeeded. The jobs above say which."; exit 1; }
+          done

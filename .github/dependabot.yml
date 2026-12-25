@@ -1,0 +1,20 @@
+# Keeps the steps of the workflow current; each is pinned to a commit.
+#
+# There is no `cargo` here on purpose. Cargo.toml and Cargo.lock come from
+# https://github.com/weavr-dev/weavr with every export: weavr raises the versions, and a change
+# made here would be undone by the next export.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    commit-message:
+      # The title of a pull request has to be a Conventional Commit.
+      prefix: "chore(deps)"
+    groups:
+      # A new major version comes alone, so that it can be read alone.
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
