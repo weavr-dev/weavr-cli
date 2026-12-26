@@ -2,6 +2,8 @@
 
 # Weavr CLI
 
+> **This repository is archived.** The `weavr` command lives in [`weavr-dev/weavr`](https://github.com/weavr-dev/weavr), under [`apps/weavr`](https://github.com/weavr-dev/weavr/tree/main/apps/weavr), together with the core. Code, releases, issues and pull requests are there. What you see here is an older copy and is not renewed. To install Weavr: [weavr.dev](https://weavr.dev/install.html).
+
 The `weavr` command of [Weavr](https://weavr.dev): your terminals and coding agents in one place, inside the terminal you already use. It opens an interface with tabs and panes, and does each single thing as a command for scripts and agents. Close it and everything keeps running.
 
 <picture>
@@ -10,10 +12,6 @@ The `weavr` command of [Weavr](https://weavr.dev): your terminals and coding age
 </picture>
 
 Weavr is early, and parts of it still change.
-
-## Where changes are made
-
-**For now, the command is worked on in the [`weavr`](https://github.com/weavr-dev/weavr) repository, under `apps/weavr`, and arrives here by an export.** Please send a pull request for the command there: the next export would undo it here. Only this repository's own files, such as this page, are changed here. [CONTRIBUTING.md](CONTRIBUTING.md#where-your-pull-request-goes) lists what goes where, and [`core/README.md`](core/README.md) names the commit this is a copy of. This note goes when the command is worked on here.
 
 ## What it does
 
@@ -37,7 +35,7 @@ A teammate asks. You decide. The people and projects in the pictures are made up
 | Part | What it is |
 | --- | --- |
 | [`weavr`](https://github.com/weavr-dev/weavr) | The core, `weavr-core`: a local service that keeps terminals, agents, permissions and accounts. The documentation of all parts is there too |
-| `weavr-cli` | This repository: the `weavr` command |
+| `weavr-cli` | This repository: an older copy of the `weavr` command, archived |
 | [`weavr-app`](https://github.com/weavr-dev/weavr-app) | The desktop app |
 
 The command and the app are surfaces. They ask the core over a private local channel and hold no credentials and no rules of their own. All parts are installed together, and each can be renewed without the others: a number in the channel's contract says whether two of them fit.
